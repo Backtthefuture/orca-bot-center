@@ -1,0 +1,463 @@
+// Browser frame controller for Bot Command Center HTML panel.
+import {
+  buildListChatsPayload,
+  buildOpenChatPayload,
+  buildOpenGroupChatPayload,
+  createInitialPanelState,
+  getAllBotsFromSnapshot,
+  getVisibleSections,
+  isGroupMemberProxySessionId,
+  renderChatsDrawerHtml,
+  renderHostOptionsHtml,
+  renderManagerHtml,
+  renderSectionsHtml,
+  renderStatusPillsHtml
+} from './panel-core.js'
+
+const STORAGE_VIEW_KEY = 'ui.viewMode'
+const STORAGE_COLLAPSED_KEY = 'ui.collapsedGroups'
+
+const state = createInitialPanelState('grid')
+
+const elGridBtn = document.getElementById('gridBtn')
+const elListBtn = document.getElementById('listBtn')
+const elRefreshBtn = document.getElementById('refreshBtn')
+const elManagerBtn = document.getElementById('managerBtn')
+const elSearchInput = document.getElementById('searchInput')
+const elHostSelect = document.getElementById('hostSelect')
+const elStatusPills = document.getElementById('statusPills')
+const elPanelScroll = document.getElementById('panelScroll')
+const elChatsDrawer = document.getElementById('chatsDrawer')
+const elManagerDrawer = document.getElementById('managerDrawer')
+const elManagerList = document.getElementById('managerList')
+const elNewGroupIcon = document.getElementById('newGroupIcon')
+const elNewGroupName = document.getElementById('newGroupName')
+const elAddGroupBtn = document.getElementById('addGroupBtn')
+const elSaveGroupsBtn = document.getElementById('saveGroupsBtn')
+const elCloseManagerBtn = document.getElementById('closeManagerBtn')
+const elToast = document.getElementById('toast')
+
+let toastTimer = null
+
+function showToast(message, isError = false) {
+  if (!elToast) return
+  elToast.textContent = message
+  elToast.classList.toggle('error', isError)
+  elToast.classList.remove('hidden')
+  if (toastTimer) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    elToast.classList.add('hidden')
+  }, 3200)
+}
+
+function persistCollapsed() {
+  if (typeof orca === 'undefined' || !orca?.storage) return
+  void orca.storage.set(STORAGE_COLLAPSED_KEY, { ...state.collapsed }).catch(() => {})
+}
+
+function persistView(view) {
+  if (typeof orca === 'undefined' || !orca?.storage) return
+  void orca.storage.set(STORAGE_VIEW_KEY, view).catch(() => {})
+}
+
+function findBotById(botId) {
+  return getAllBotsFromSnapshot(state.snapshot).find((b) => b.id === botId) || null
+}
+
+function findGroupById(groupId) {
+  return (state.snapshot?.groups || state.snapshot?.teams || []).find((g) => g.id === groupId) || null
+}
+
+function mergeAvatarAssets(snapshot) {
+  if (snapshot?.avatarAssets && typeof snapshot.avatarAssets === 'object') {
+    Object.assign(state.avatarCache, snapshot.avatarAssets)
+  }
+}
+
+function hasMissingAvatarAssets(snapshot) {
+  const allBots = getAllBotsFromSnapshot(snapshot)
+  for (const bot of allBots) {
+    if (bot.avatarKey && !snapshot?.avatarAssets?.[bot.avatarKey] && !state.avatarCache[bot.avatarKey]) {
+      return true
+    }
+  }
+  return false
+}
+
+function render() {
+  elGridBtn?.classList.toggle('active', state.view === 'grid')
+  elListBtn?.classList.toggle('active', state.view === 'list')
+  elManagerBtn?.classList.toggle('active', state.managerOpen)
+
+  if (elStatusPills) {
+    elStatusPills.innerHTML = renderStatusPillsHtml(state.snapshot?.counts, state.statusFilter)
+  }
+
+  if (elHostSelect) {
+    const hostIds = new Set((state.snapshot?.hosts || []).map((h) => h.id))
+    if (state.hostFilter !== 'all' && !hostIds.has(state.hostFilter)) {
+      state.hostFilter = 'all'
+    }
+    elHostSelect.innerHTML = renderHostOptionsHtml(state.snapshot?.hosts || [], state.hostFilter)
+  }
+
+  if (elPanelScroll) {
+    const sections = getVisibleSections(state.snapshot, state)
+    elPanelScroll.innerHTML = renderSectionsHtml(sections, state)
+  }
+
+  if (elChatsDrawer) {
+    if (state.expandedChatsBot) {
+      elChatsDrawer.classList.remove('hidden')
+      elChatsDrawer.innerHTML = renderChatsDrawerHtml(state)
+    } else {
+      elChatsDrawer.classList.add('hidden')
+      elChatsDrawer.innerHTML = ''
+    }
+  }
+
+  if (elManagerDrawer) {
+    elManagerDrawer.classList.toggle('hidden', !state.managerOpen)
+    if (state.managerOpen && elManagerList) {
+      elManagerList.innerHTML = renderManagerHtml(
+        state.draftGroups,
+        getAllBotsFromSnapshot(state.snapshot),
+        state.snapshot,
+        state.avatarCache
+      )
+    }
+  }
+}
+
+async function fetchSnapshot(force = false) {
+  if (typeof orca === 'undefined' || !orca?.plugin) return
+  elRefreshBtn?.classList.add('spinning')
+  try {
+    const snapshot = await orca.plugin.request('bots.snapshot', { force: Boolean(force) })
+    mergeAvatarAssets(snapshot)
+    state.snapshot = snapshot
+    state.loading = false
+    if (!state.managerOpen) {
+      state.draftGroups = (snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
+    }
+    render()
+  } catch (err) {
+    state.loading = false
+    render()
+    showToast(`刷新失败：${err?.message || String(err)}`, true)
+  } finally {
+    elRefreshBtn?.classList.remove('spinning')
+  }
+}
+
+async function openBot(bot, chatId) {
+  if (!bot || typeof orca === 'undefined' || !orca?.plugin) return
+  if (chatId && isGroupMemberProxySessionId(chatId)) {
+    showToast('已拦截打开成员 Bot 的内部群组代理会话，请直接点击群组「进群聊」进入。', true)
+    return
+  }
+  state.selectedBotId = bot.id
+  state.selectedGroupId = null
+  render()
+  try {
+    const payload = buildOpenChatPayload(bot, chatId)
+    const res = await orca.plugin.request('bots.openChat', payload)
+    if (!res?.ok) {
+      showToast(res?.message || `无法打开「${bot.name}」的会话`, true)
+    }
+  } catch (err) {
+    showToast(`打开会话失败：${err?.message || String(err)}`, true)
+  }
+}
+
+async function openGroup(group) {
+  if (!group || typeof orca === 'undefined' || !orca?.plugin) return
+  try {
+    const payload = buildOpenGroupChatPayload(group)
+    const res = await orca.plugin.request('bots.openGroupChat', payload)
+    if (res?.ok) {
+      state.selectedGroupId = group.id
+      state.selectedBotId = null
+      render()
+    } else {
+      showToast(res?.message || `无法打开「${group.name}」群聊`, true)
+    }
+  } catch (err) {
+    showToast(`打开群聊失败：${err?.message || String(err)}`, true)
+  }
+}
+
+async function toggleBotChats(bot) {
+  if (!bot || typeof orca === 'undefined' || !orca?.plugin) return
+  if (state.expandedChatsBot && state.expandedChatsBot.id === bot.id) {
+    state.expandedChatsBot = null
+    state.expandedChats = []
+    state.expandedChatsError = ''
+    render()
+    return
+  }
+
+  state.expandedChatsBot = bot
+  state.expandedChats = []
+  state.expandedChatsError = ''
+  state.expandedChatsLoading = true
+  render()
+
+  try {
+    const payload = buildListChatsPayload(bot)
+    const res = await orca.plugin.request('bots.listChats', payload)
+    state.expandedChatsLoading = false
+    if (res?.ok) {
+      state.expandedChats = res.chats || []
+    } else {
+      state.expandedChatsError = res?.message || '拉取会话失败'
+    }
+  } catch (err) {
+    state.expandedChatsLoading = false
+    state.expandedChatsError = err?.message || String(err)
+  }
+  render()
+}
+
+function openManager() {
+  state.managerOpen = !state.managerOpen
+  if (state.managerOpen) {
+    state.draftGroups = (state.snapshot?.customGroups || []).map((g) => ({
+      ...g,
+      botIds: [...g.botIds]
+    }))
+  }
+  render()
+}
+
+async function saveDraftGroups() {
+  if (typeof orca === 'undefined' || !orca?.plugin) return
+  try {
+    const cleaned = state.draftGroups
+      .map((g) => ({
+        id: g.id,
+        name: (g.name || '').trim(),
+        icon: (g.icon || '👥').trim() || '👥',
+        botIds: [...g.botIds]
+      }))
+      .filter((g) => g.name.length > 0)
+
+    const res = await orca.plugin.request('bots.saveCustomGroups', { groups: cleaned })
+    if (res?.snapshot) {
+      mergeAvatarAssets(res.snapshot)
+      state.snapshot = res.snapshot
+      state.draftGroups = (res.snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
+    }
+    state.managerOpen = false
+    render()
+    showToast('群组已保存')
+  } catch (err) {
+    showToast(`保存群组失败：${err?.message || String(err)}`, true)
+  }
+}
+
+// Bind static UI listeners
+elGridBtn?.addEventListener('click', () => {
+  state.view = 'grid'
+  persistView('grid')
+  render()
+})
+
+elListBtn?.addEventListener('click', () => {
+  state.view = 'list'
+  persistView('list')
+  render()
+})
+
+elRefreshBtn?.addEventListener('click', () => {
+  void fetchSnapshot(true)
+})
+
+elManagerBtn?.addEventListener('click', openManager)
+elCloseManagerBtn?.addEventListener('click', () => {
+  state.managerOpen = false
+  render()
+})
+
+elAddGroupBtn?.addEventListener('click', () => {
+  const name = (elNewGroupName?.value || '').trim()
+  const icon = (elNewGroupIcon?.value || '👥').trim() || '👥'
+  if (!name) {
+    showToast('请输入群组名称', true)
+    return
+  }
+  state.draftGroups.push({
+    id: `group-${Date.now().toString(36)}`,
+    name,
+    icon,
+    botIds: []
+  })
+  if (elNewGroupName) elNewGroupName.value = ''
+  render()
+})
+
+elSaveGroupsBtn?.addEventListener('click', () => {
+  void saveDraftGroups()
+})
+
+elSearchInput?.addEventListener('input', (e) => {
+  state.search = e.target.value || ''
+  render()
+})
+
+elHostSelect?.addEventListener('change', (e) => {
+  state.hostFilter = e.target.value || 'all'
+  render()
+})
+
+elStatusPills?.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-status]')
+  if (!btn) return
+  state.statusFilter = btn.getAttribute('data-status') || 'all'
+  render()
+})
+
+elPanelScroll?.addEventListener('click', (e) => {
+  const chatsBtn = e.target.closest('[data-chats-bot]')
+  if (chatsBtn) {
+    e.stopPropagation()
+    const bot = findBotById(chatsBtn.getAttribute('data-chats-bot'))
+    if (bot) void toggleBotChats(bot)
+    return
+  }
+
+  const toggleEl = e.target.closest('[data-toggle-group]')
+  if (toggleEl) {
+    e.stopPropagation()
+    const gid = toggleEl.getAttribute('data-toggle-group')
+    if (gid) {
+      state.collapsed[gid] = !state.collapsed[gid]
+      persistCollapsed()
+      render()
+    }
+    return
+  }
+
+  const groupOpenEl = e.target.closest('[data-open-group]')
+  if (groupOpenEl) {
+    const group = findGroupById(groupOpenEl.getAttribute('data-open-group'))
+    if (group) void openGroup(group)
+    return
+  }
+
+  const botEl = e.target.closest('[data-open-bot]')
+  if (botEl) {
+    const bot = findBotById(botEl.getAttribute('data-open-bot'))
+    if (bot) void openBot(bot)
+  }
+})
+
+elChatsDrawer?.addEventListener('click', (e) => {
+  if (e.target.closest('[data-close-chats]')) {
+    state.expandedChatsBot = null
+    state.expandedChats = []
+    render()
+    return
+  }
+  const item = e.target.closest('[data-open-chat-id]')
+  if (item && state.expandedChatsBot) {
+    const chatId = item.getAttribute('data-open-chat-id')
+    void openBot(state.expandedChatsBot, chatId || undefined)
+  }
+})
+
+elManagerList?.addEventListener('click', (e) => {
+  const delBtn = e.target.closest('[data-mgr-delete]')
+  if (delBtn) {
+    const gid = delBtn.getAttribute('data-mgr-delete')
+    state.draftGroups = state.draftGroups.filter((g) => g.id !== gid)
+    render()
+    return
+  }
+  const chip = e.target.closest('[data-mgr-toggle-bot]')
+  if (chip) {
+    const raw = chip.getAttribute('data-mgr-toggle-bot') || ''
+    const [gid, botId] = raw.split('::')
+    if (!gid || !botId) return
+    for (const g of state.draftGroups) {
+      if (g.id === gid) {
+        if (g.botIds.includes(botId)) {
+          g.botIds = g.botIds.filter((id) => id !== botId)
+        } else {
+          g.botIds = [...g.botIds, botId]
+        }
+      } else {
+        // Keep each bot in at most one custom group.
+        g.botIds = g.botIds.filter((id) => id !== botId)
+      }
+    }
+    render()
+  }
+})
+
+elManagerList?.addEventListener('input', (e) => {
+  const iconInput = e.target.closest('[data-mgr-icon]')
+  if (iconInput) {
+    const gid = iconInput.getAttribute('data-mgr-icon')
+    const g = state.draftGroups.find((x) => x.id === gid)
+    if (g) g.icon = iconInput.value
+    return
+  }
+  const nameInput = e.target.closest('[data-mgr-name]')
+  if (nameInput) {
+    const gid = nameInput.getAttribute('data-mgr-name')
+    const g = state.draftGroups.find((x) => x.id === gid)
+    if (g) g.name = nameInput.value
+  }
+})
+
+async function init() {
+  render()
+  if (typeof orca === 'undefined') return
+
+  // Theme listener
+  if (typeof orca.on === 'function') {
+    orca.on('theme', ({ colorScheme }) => {
+      document.documentElement.dataset.theme = colorScheme
+    })
+  }
+
+  // Restore persisted UI state & defaultView setting
+  try {
+    const [savedView, savedCollapsed, defaultView] = await Promise.all([
+      orca.storage.get(STORAGE_VIEW_KEY).catch(() => null),
+      orca.storage.get(STORAGE_COLLAPSED_KEY).catch(() => null),
+      orca.settings.get('defaultView').catch(() => 'grid')
+    ])
+    if (savedView === 'grid' || savedView === 'list') {
+      state.view = savedView
+    } else if (defaultView === 'grid' || defaultView === 'list') {
+      state.view = defaultView
+    }
+    if (savedCollapsed && typeof savedCollapsed === 'object' && !Array.isArray(savedCollapsed)) {
+      state.collapsed = { ...savedCollapsed }
+    }
+  } catch {
+    // Ignore storage read failures.
+  }
+
+  // Listen for live worker pushes
+  if (orca.plugin && typeof orca.plugin.on === 'function') {
+    orca.plugin.on('bots.updated', (snapshot) => {
+      mergeAvatarAssets(snapshot)
+      state.snapshot = snapshot
+      state.loading = false
+      if (!state.managerOpen) {
+        state.draftGroups = (snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
+      }
+      render()
+      if (hasMissingAvatarAssets(snapshot)) {
+        void fetchSnapshot(false)
+      }
+    })
+  }
+
+  await fetchSnapshot(false)
+}
+
+void init()

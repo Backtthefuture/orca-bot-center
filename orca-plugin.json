@@ -1,0 +1,104 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-command-center",
+  "name": "Bot 指挥台",
+  "version": "1.0.0",
+  "description": "右侧边栏多节点 Bot 指挥台：按群组与独立分区实时总览本机与远端 Bot 状态，支持宫格/列表切换与一键直达会话。",
+  "author": {
+    "name": "Backtthefuture",
+    "url": "https://github.com/Backtthefuture"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/Backtthefuture/orca-bot-center",
+  "homepage": "https://github.com/Backtthefuture/orca-bot-center",
+  "engines": {
+    "orca": ">=1.4.291"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/main.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "command-center",
+        "title": "Bot 指挥台",
+        "icon": "bot",
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "keep"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "bot-status-summary",
+        "text": "Bot 指挥台",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Bot 指挥台：点击刷新 Bot 状态",
+        "command": "bot-command-center.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "bot-command-center.refresh",
+        "title": "Bot 指挥台：刷新 Bot 列表与状态"
+      },
+      {
+        "id": "bot-command-center.toggleSidebar",
+        "title": "Bot 指挥台：切换右侧边栏",
+        "action": "sidebar.right.toggle"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultView",
+        "title": "默认视图",
+        "description": "打开 Bot 指挥台时默认展示的视图模式（当未手动切换保存时生效）。",
+        "type": "string",
+        "default": "grid",
+        "enum": [
+          "grid",
+          "list"
+        ],
+        "enumLabels": [
+          "宫格视图",
+          "紧凑列表"
+        ]
+      },
+      {
+        "key": "refreshIntervalSec",
+        "title": "自动刷新间隔（秒）",
+        "description": "后台自动轮询刷新 Bot 列表与状态的时间间隔。",
+        "type": "integer",
+        "default": 30,
+        "minimum": 5,
+        "maximum": 300
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    }
+  ]
+}

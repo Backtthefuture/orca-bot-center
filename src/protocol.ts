@@ -1,0 +1,185 @@
+// Shared panel <-> worker RPC protocol and domain types.
+
+export type BotStatus = 'working' | 'waiting' | 'idle' | 'paused'
+
+export type ViewMode = 'grid' | 'list'
+
+export type OpenTargetType = 'group' | 'bot' | 'chat'
+
+export interface StatusCounts {
+  all: number
+  waiting: number
+  working: number
+  idle: number
+  paused: number
+}
+
+export interface BotItem {
+  id: string
+  name: string
+  shortName: string
+  agent: string
+  avatar: string | null
+  avatarKey: string | null
+  avatarColor: string | null
+  avatarUrl?: string | null
+  emoji: string
+  accentColor: string
+  specialty: string
+  paused: boolean
+  host: string
+  hostLabel: string
+  isRemote: boolean
+  chatsCount: number
+  hasHomeChat: boolean
+  status: BotStatus
+  unread: boolean
+  lastActivityAt: number | null
+  groupId: string | null
+}
+
+export interface BotGroupMemberSession {
+  botId: string
+  sessionId: string
+  host?: string
+}
+
+export interface BotGroup {
+  id: string
+  name: string
+  icon: string
+  source: 'db' | 'custom'
+  botIds: string[]
+  bots: BotItem[]
+  counts: StatusCounts
+  groupId?: string | null
+  host?: string
+  folder?: string | null
+  folderWorkspaceId?: string | null
+  memberSessions?: BotGroupMemberSession[]
+  canOpenGroupChat?: boolean
+  latestPreview?: string | null
+  latestAuthor?: string | null
+  lastActivityAt?: number | null
+}
+
+export interface CustomGroupConfig {
+  id: string
+  name: string
+  icon: string
+  botIds: string[]
+}
+
+export interface HostNodeInfo {
+  id: string
+  label: string
+  count: number
+  isRemote: boolean
+}
+
+export interface BotChatItem {
+  id: string
+  title: string
+  home: boolean
+  closed: boolean
+  lastActivityAt: number | null
+  lastAsked: string | null
+  lastSaid: string | null
+}
+
+export interface BotsSnapshot {
+  groups: BotGroup[]
+  soloBots: BotItem[]
+  customGroups: CustomGroupConfig[]
+  avatarAssets: Record<string, string>
+  hosts: HostNodeInfo[]
+  counts: StatusCounts
+  updatedAt: number
+  warnings: string[]
+}
+
+export interface OpenChatInput {
+  targetType?: 'bot' | 'chat'
+  botName: string
+  botId?: string
+  host?: string
+  chatId?: string
+}
+
+export interface OpenChatOutput {
+  ok: boolean
+  targetType?: 'bot' | 'chat'
+  chatId?: string
+  code?:
+    | 'invalid_target_type'
+    | 'group_proxy_session_blocked'
+    | 'missing_bot'
+    | 'no_active_chat'
+    | 'open_failed'
+  message?: string
+}
+
+export interface OpenGroupChatInput {
+  targetType?: 'group'
+  groupId: string
+  groupName?: string
+  host?: string
+  folderWorkspaceId?: string
+}
+
+export interface OpenGroupChatOutput {
+  ok: boolean
+  targetType: 'group'
+  groupId?: string
+  workspaceId?: string
+  code?:
+    | 'invalid_target_type'
+    | 'missing_group_id'
+    | 'group_proxy_session_blocked'
+    | 'custom_group_not_chat'
+    | 'missing_workspace_id'
+    | 'workspace_open_failed'
+    | 'group_open_unsupported'
+  message?: string
+}
+
+export interface ListChatsInput {
+  botName: string
+  host?: string
+  includeAll?: boolean
+}
+
+export interface ListChatsOutput {
+  ok: boolean
+  chats: BotChatItem[]
+  message?: string
+}
+
+export interface SaveCustomGroupsInput {
+  groups: CustomGroupConfig[]
+}
+
+export interface SaveCustomGroupsOutput {
+  ok: boolean
+  snapshot: BotsSnapshot
+}
+
+declare module 'orca' {
+  interface PluginRequests {
+    /** Fetch grouped bots, solo bots, host list, and realtime status counts. */
+    'bots.snapshot': { input?: { force?: boolean }; output: BotsSnapshot }
+    /** Open a bot's Home Chat or a specific chatId. */
+    'bots.openChat': { input: OpenChatInput; output: OpenChatOutput }
+    /** Open an Orca Bot Group chat directly from a group header. */
+    'bots.openGroupChat': { input: OpenGroupChatInput; output: OpenGroupChatOutput }
+    /** List chats for a bot so the panel can jump to any session. */
+    'bots.listChats': { input: ListChatsInput; output: ListChatsOutput }
+    /** Save user-defined groups to plugin storage and return updated snapshot. */
+    'bots.saveCustomGroups': { input: SaveCustomGroupsInput; output: SaveCustomGroupsOutput }
+  }
+
+  interface PluginPanelEvents {
+    /** Broadcast to open panels whenever bot status or grouping changes. */
+    'bots.updated': BotsSnapshot
+  }
+}

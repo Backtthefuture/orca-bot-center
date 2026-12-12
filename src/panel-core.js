@@ -1,0 +1,448 @@
+// Pure panel state, filtering, and HTML rendering helpers.
+// Shared by src/panel.js (browser frame) and src/panel.test.ts (Node unit tests).
+
+export const STATUS_LABELS = {
+  working: '工作中',
+  waiting: '等你处理',
+  idle: '空闲',
+  paused: '已暂停'
+}
+
+export const GROUP_MEMBER_PROXY_SESSION_PREFIX = 'bot-group-member-'
+
+export function isGroupMemberProxySessionId(sessionId) {
+  return typeof sessionId === 'string' && sessionId.trim().startsWith(GROUP_MEMBER_PROXY_SESSION_PREFIX)
+}
+
+export function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+export function createInitialPanelState(defaultView = 'grid') {
+  return {
+    view: defaultView === 'list' ? 'list' : 'grid',
+    statusFilter: 'all',
+    hostFilter: 'all',
+    search: '',
+    selectedBotId: null,
+    selectedGroupId: null,
+    collapsed: {},
+    managerOpen: false,
+    draftGroups: [],
+    avatarCache: {},
+    expandedChatsBot: null,
+    expandedChats: [],
+    expandedChatsLoading: false,
+    expandedChatsError: '',
+    loading: true,
+    snapshot: null
+  }
+}
+
+export function buildOpenChatPayload(bot, chatId) {
+  const trimmedChatId = typeof chatId === 'string' && chatId.trim() ? chatId.trim() : ''
+  const payload = {
+    targetType: trimmedChatId ? 'chat' : 'bot',
+    botName: typeof bot?.name === 'string' ? bot.name : ''
+  }
+  if (typeof bot?.id === 'string' && bot.id.trim()) {
+    payload.botId = bot.id.trim()
+  }
+  if (typeof bot?.host === 'string' && bot.host.trim()) {
+    payload.host = bot.host.trim()
+  }
+  if (trimmedChatId) {
+    payload.chatId = trimmedChatId
+  }
+  return payload
+}
+
+export function buildListChatsPayload(bot, includeAll = false) {
+  const payload = {
+    botName: typeof bot?.name === 'string' ? bot.name : ''
+  }
+  if (typeof bot?.host === 'string' && bot.host.trim()) {
+    payload.host = bot.host.trim()
+  }
+  if (includeAll) {
+    payload.includeAll = true
+  }
+  return payload
+}
+
+export function buildOpenGroupChatPayload(group) {
+  const payload = {
+    targetType: 'group',
+    groupId: typeof group?.id === 'string' ? group.id : ''
+  }
+  if (typeof group?.name === 'string' && group.name.trim()) {
+    payload.groupName = group.name.trim()
+  }
+  if (typeof group?.host === 'string' && group.host.trim()) {
+    payload.host = group.host.trim()
+  }
+  if (typeof group?.folderWorkspaceId === 'string' && group.folderWorkspaceId.trim()) {
+    payload.folderWorkspaceId = group.folderWorkspaceId.trim()
+  }
+  return payload
+}
+
+export function resolveBotAvatarUrl(bot, snapshot, avatarCache) {
+  if (!bot) return null
+  if (typeof bot.avatarUrl === 'string' && bot.avatarUrl.startsWith('data:image/')) {
+    return bot.avatarUrl
+  }
+  const key = bot.avatarKey
+  if (!key) return null
+  const fromSnap = snapshot?.avatarAssets?.[key]
+  if (typeof fromSnap === 'string' && fromSnap.startsWith('data:image/')) {
+    return fromSnap
+  }
+  const fromCache = avatarCache?.[key]
+  if (typeof fromCache === 'string' && fromCache.startsWith('data:image/')) {
+    return fromCache
+  }
+  return null
+}
+
+export function renderAvatarInnerHtml(bot, snapshot, avatarCache, mini = false) {
+  const url = resolveBotAvatarUrl(bot, snapshot, avatarCache)
+  if (url) {
+    const cls = mini ? 'mini-avatar-img' : 'avatar-img'
+    return `<img class="${cls}" src="${escapeHtml(url)}" alt="${escapeHtml(bot.name || '')}" />`
+  }
+  return escapeHtml(bot?.emoji || '🤖')
+}
+
+export function getVisibleSections(snapshot, state) {
+  if (!snapshot) return []
+  const q = (state.search || '').trim().toLowerCase()
+  const sections = []
+
+  const matchBot = (bot, groupName) => {
+    if (state.statusFilter !== 'all' && bot.status !== state.statusFilter) return false
+    if (state.hostFilter !== 'all' && bot.host !== state.hostFilter) return false
+    if (q) {
+      const haystack = `${bot.name} ${bot.specialty || ''} ${groupName || ''} ${bot.hostLabel || ''}`.toLowerCase()
+      if (!haystack.includes(q)) return false
+    }
+    return true
+  }
+
+  const rawGroups = snapshot.groups || snapshot.teams || []
+  for (const group of rawGroups) {
+    const matched = (group.bots || []).filter((b) => matchBot(b, group.name))
+    if (matched.length === 0) continue
+    sections.push({
+      id: group.id,
+      groupId: group.groupId || null,
+      name: group.name,
+      icon: group.icon || '👥',
+      kind: 'group',
+      source: group.source || 'custom',
+      host: group.host || 'local',
+      folder: group.folder || null,
+      folderWorkspaceId: group.folderWorkspaceId || null,
+      canOpenGroupChat: Boolean(group.canOpenGroupChat),
+      latestPreview: group.latestPreview || null,
+      latestAuthor: group.latestAuthor || null,
+      lastActivityAt: group.lastActivityAt ?? null,
+      bots: matched,
+      waitingCount: matched.filter((b) => b.status === 'waiting').length,
+      workingCount: matched.filter((b) => b.status === 'working').length
+    })
+  }
+
+  const soloMatched = (snapshot.soloBots || []).filter((b) => matchBot(b, '独立 Bot'))
+  if (soloMatched.length > 0) {
+    sections.push({
+      id: 'solo-bots',
+      name: '独立 Bot',
+      icon: '🤖',
+      kind: 'solo',
+      bots: soloMatched,
+      waitingCount: soloMatched.filter((b) => b.status === 'waiting').length,
+      workingCount: soloMatched.filter((b) => b.status === 'working').length
+    })
+  }
+
+  return sections
+}
+
+export function getAllBotsFromSnapshot(snapshot) {
+  if (!snapshot) return []
+  const list = []
+  for (const group of snapshot.groups || snapshot.teams || []) {
+    for (const bot of group.bots || []) list.push(bot)
+  }
+  for (const bot of snapshot.soloBots || []) list.push(bot)
+  return list
+}
+
+export function shortHostBadge(hostLabel) {
+  if (!hostLabel) return '远端'
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(hostLabel)) {
+    const parts = hostLabel.split('.')
+    return `.${parts[3]}`
+  }
+  return hostLabel.length > 6 ? hostLabel.slice(0, 6) : hostLabel
+}
+
+function renderGroupStackedAvatarsHtml(section, state) {
+  const previewBots = (section.bots || []).slice(0, 2)
+  if (previewBots.length === 0) {
+    return `<span class="group-icon">${escapeHtml(section.icon || '👥')}</span>`
+  }
+  let html = '<div class="group-stack-av">'
+  for (const bot of previewBots) {
+    const avatarBg = bot.avatarColor || bot.accentColor
+    const avatarInner = renderAvatarInnerHtml(bot, state.snapshot, state.avatarCache, false)
+    html += `<div class="mini-av" style="background:${escapeHtml(avatarBg)}">${avatarInner}</div>`
+  }
+  html += '</div>'
+  return html
+}
+
+function buildGroupSummaryText(section) {
+  if (section.latestPreview) {
+    const prefix = section.latestAuthor ? `${section.latestAuthor}：` : ''
+    return `${prefix}${section.latestPreview}`
+  }
+  const parts = []
+  if (section.waitingCount > 0) parts.push(`${section.waitingCount} 等你`)
+  if (section.workingCount > 0) parts.push(`${section.workingCount} 运行`)
+  if (parts.length > 0) return parts.join(' · ')
+  const names = (section.bots || []).map((b) => b.name).join('、')
+  return names ? `成员：${names}` : '点击进入群聊'
+}
+
+export function renderSectionsHtml(sections, state) {
+  if (state.loading && !state.snapshot) {
+    return '<div class="empty-state">正在加载 Bot 列表…</div>'
+  }
+  if (!sections.length) {
+    return '<div class="empty-state">没有匹配的 Bot</div>'
+  }
+
+  let html = ''
+  for (const section of sections) {
+    const isCollapsed = Boolean(state.collapsed[section.id])
+    html += `<div class="group-block ${isCollapsed ? 'collapsed' : ''}" data-group="${escapeHtml(section.id)}">`
+
+    if (section.kind === 'group' && (section.source === 'db' || section.canOpenGroupChat)) {
+      const groupSelected = state.selectedGroupId === section.id ? 'selected' : ''
+      const summaryText = buildGroupSummaryText(section)
+      const openTitle = section.canOpenGroupChat
+        ? escapeHtml(`点击进入「${section.name}」群聊`)
+        : escapeHtml(`「${section.name}」暂未关联本机群聊工作区，请从左侧边栏打开`)
+      const actionTagHtml = section.canOpenGroupChat
+        ? '<span class="enter-chat-tag">进群聊 ↗</span>'
+        : '<span class="enter-chat-tag sidebar-hint-tag">左侧栏打开</span>'
+      const caretChar = isCollapsed ? '▸' : '▾'
+      html += `<div class="group-header-a ${groupSelected}">`
+      html += `<button type="button" class="group-collapse-btn" data-toggle-group="${escapeHtml(section.id)}" aria-expanded="${isCollapsed ? 'false' : 'true'}" title="折叠 / 展开群成员">${caretChar}</button>`
+      html += `<button type="button" class="group-open-area" data-open-group="${escapeHtml(section.id)}" data-target-type="group" title="${openTitle}">`
+      html += `<div class="group-open-left">`
+      html += renderGroupStackedAvatarsHtml(section, state)
+      html += `<div class="group-text-col">`
+      html += `<div class="group-name-line">`
+      html += `<span class="group-name">${escapeHtml(section.name)}</span>`
+      html += `<span class="group-count">${section.bots.length}</span>`
+      if (section.waitingCount > 0) {
+        html += `<span class="mini-badge waiting"><span class="dot waiting"></span>${section.waitingCount} 等你</span>`
+      }
+      if (section.workingCount > 0) {
+        html += `<span class="mini-badge working"><span class="dot working"></span>${section.workingCount} 运行</span>`
+      }
+      html += `</div>`
+      html += `<div class="group-preview" title="${escapeHtml(summaryText)}">${escapeHtml(summaryText)}</div>`
+      html += `</div></div>`
+      html += actionTagHtml
+      html += `</button></div>`
+    } else {
+      html += `<div class="group-header" data-toggle-group="${escapeHtml(section.id)}">`
+      html += `<div class="group-left">`
+      html += `<span class="chev">▾</span>`
+      html += `<span class="group-icon">${escapeHtml(section.icon)}</span>`
+      html += `<span class="group-name">${escapeHtml(section.name)}</span>`
+      html += `<span class="group-count">${section.bots.length}</span>`
+      html += `</div>`
+      html += `<div class="group-badges">`
+      if (section.waitingCount > 0) {
+        html += `<span class="mini-badge waiting"><span class="dot waiting"></span>${section.waitingCount} 等你</span>`
+      }
+      if (section.workingCount > 0) {
+        html += `<span class="mini-badge working"><span class="dot working"></span>${section.workingCount} 运行</span>`
+      }
+      html += `</div></div>`
+    }
+
+    if (state.view === 'grid') {
+      html += `<div class="bot-container bot-grid">`
+      for (const bot of section.bots) {
+        const sel = bot.id === state.selectedBotId ? 'selected' : ''
+        const paused = bot.status === 'paused' ? 'paused-card' : ''
+        const titleAttr = escapeHtml(`${bot.name}${bot.specialty ? '：' + bot.specialty : ''}`)
+        html += `<div class="bot-card ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" title="${titleAttr}">`
+        if (bot.isRemote) {
+          html += `<span class="remote-tag" title="远端节点：${escapeHtml(bot.hostLabel)}">${escapeHtml(shortHostBadge(bot.hostLabel))}</span>`
+        }
+        if (bot.chatsCount > 1) {
+          html += `<button type="button" class="chat-count-btn" data-chats-bot="${escapeHtml(bot.id)}" title="展开 ${bot.chatsCount} 个会话">${bot.chatsCount}▾</button>`
+        }
+        const avatarBg = bot.avatarColor || bot.accentColor
+        const avatarInner = renderAvatarInnerHtml(bot, state.snapshot, state.avatarCache, false)
+        html += `<div class="avatar-wrap">`
+        html += `<div class="avatar-box" style="background:${escapeHtml(avatarBg)}">${avatarInner}</div>`
+        html += `<span class="status-badge-dot ${escapeHtml(bot.status)}"></span>`
+        html += `</div>`
+        html += `<div class="card-name"><span>${escapeHtml(bot.name)}</span></div>`
+        html += `<div class="card-meta">${escapeHtml(STATUS_LABELS[bot.status] || bot.status)}</div>`
+        html += `</div>`
+      }
+      html += `</div>`
+    } else {
+      html += `<div class="bot-container bot-list">`
+      for (const bot of section.bots) {
+        const sel = bot.id === state.selectedBotId ? 'selected' : ''
+        const paused = bot.status === 'paused' ? 'paused-card' : ''
+        const avatarBg = bot.avatarColor || bot.accentColor
+        const avatarInner = renderAvatarInnerHtml(bot, state.snapshot, state.avatarCache, false)
+        html += `<div class="bot-row ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" title="${escapeHtml(bot.specialty || bot.name)}">`
+        html += `<div class="row-avatar" style="background:${escapeHtml(avatarBg)}">${avatarInner}</div>`
+        html += `<div class="row-main">`
+        html += `<div class="row-top">`
+        html += `<span class="row-name">${escapeHtml(bot.name)}</span>`
+        if (bot.isRemote) {
+          html += `<span class="row-remote" title="远端节点：${escapeHtml(bot.hostLabel)}">${escapeHtml(shortHostBadge(bot.hostLabel))}</span>`
+        }
+        html += `</div>`
+        html += `<div class="row-desc">${escapeHtml(bot.specialty || bot.agent)}</div>`
+        html += `</div>`
+        html += `<div class="row-right">`
+        html += `<span class="row-status-text"><span class="dot ${escapeHtml(bot.status)}"></span>${escapeHtml(STATUS_LABELS[bot.status] || bot.status)}</span>`
+        html += `<button type="button" class="row-chats-btn" data-chats-bot="${escapeHtml(bot.id)}" title="查看历史会话">${bot.chatsCount} 会话 ▾</button>`
+        html += `</div>`
+        html += `</div>`
+      }
+      html += `</div>`
+    }
+    html += `</div>`
+  }
+  return html
+}
+
+export function renderStatusPillsHtml(counts, activeStatus) {
+  const c = counts || { all: 0, waiting: 0, working: 0, idle: 0, paused: 0 }
+  const defs = [
+    { key: 'all', label: `全部 ${c.all}`, dot: '' },
+    { key: 'waiting', label: `等你 ${c.waiting}`, dot: 'waiting' },
+    { key: 'working', label: `工作中 ${c.working}`, dot: 'working' },
+    { key: 'idle', label: `空闲 ${c.idle}`, dot: 'idle' },
+    { key: 'paused', label: `暂停 ${c.paused}`, dot: 'paused' }
+  ]
+  return defs
+    .map((d) => {
+      const active = activeStatus === d.key ? 'active' : ''
+      const dotHtml = d.dot ? `<span class="dot ${d.dot}"></span>` : ''
+      return `<button type="button" class="pill ${active}" data-status="${d.key}">${dotHtml}${escapeHtml(d.label)}</button>`
+    })
+    .join('')
+}
+
+export function renderHostOptionsHtml(hosts, activeHost) {
+  const options = [`<option value="all"${activeHost === 'all' ? ' selected' : ''}>全部节点</option>`]
+  for (const h of hosts || []) {
+    const selected = activeHost === h.id ? ' selected' : ''
+    options.push(
+      `<option value="${escapeHtml(h.id)}"${selected}>${escapeHtml(h.label)} (${h.count})</option>`
+    )
+  }
+  return options.join('')
+}
+
+export function renderChatsDrawerHtml(state) {
+  if (!state.expandedChatsBot) return ''
+  const bot = state.expandedChatsBot
+  const headAvatar = renderAvatarInnerHtml(bot, state.snapshot, state.avatarCache, true)
+  let html = `<div class="chats-drawer-head">`
+  html += `<span>${headAvatar} ${escapeHtml(bot.name)} · 会话列表</span>`
+  html += `<button type="button" class="danger-btn" data-close-chats="1">关闭</button>`
+  html += `</div>`
+
+  if (state.expandedChatsLoading) {
+    html += `<div class="empty-state" style="padding:12px;">正在拉取会话…</div>`
+    return html
+  }
+  if (state.expandedChatsError) {
+    html += `<div class="empty-state" style="padding:12px;">${escapeHtml(state.expandedChatsError)}</div>`
+    return html
+  }
+  const visibleChats = (state.expandedChats || []).filter((chat) => chat && !isGroupMemberProxySessionId(chat.id))
+  if (!visibleChats.length) {
+    html += `<div class="empty-state" style="padding:12px;">暂无可用会话</div>`
+    return html
+  }
+
+  for (const chat of visibleChats) {
+    const preview = chat.lastSaid || chat.lastAsked || ''
+    html += `<div class="chat-item" data-open-chat-id="${escapeHtml(chat.id)}" data-target-type="chat">`
+    html += `<div class="chat-item-top">`
+    html += `<span class="chat-item-title">${escapeHtml(chat.title)}</span>`
+    if (chat.home) html += `<span class="chat-home-tag">Home</span>`
+    html += `</div>`
+    if (preview) {
+      html += `<div class="chat-item-preview">${escapeHtml(preview.slice(0, 72))}</div>`
+    }
+    html += `</div>`
+  }
+  return html
+}
+
+export function renderManagerHtml(draftGroups, allBots, snapshot, avatarCache) {
+  const dbGroups = (snapshot?.groups || snapshot?.teams || []).filter((g) => g.source === 'db')
+  let html = ''
+
+  if (dbGroups.length > 0) {
+    html += `<div class="manager-section-label">Orca 已有群组（自动同步）</div>`
+    for (const g of dbGroups) {
+      const names = (g.bots || []).map((b) => b.name).join('、') || '暂无成员'
+      html += `<div class="manager-readonly-card">`
+      html += `<div class="manager-readonly-head"><span>${escapeHtml(g.icon || '👥')} ${escapeHtml(g.name)}</span><span class="manager-source-tag">Orca 群组</span></div>`
+      html += `<div class="manager-readonly-members">成员：${escapeHtml(names)}</div>`
+      html += `</div>`
+    }
+  }
+
+  if (dbGroups.length > 0) {
+    html += `<div class="manager-section-label">自定义群组</div>`
+  }
+
+  if (!draftGroups.length) {
+    html += '<div class="empty-state" style="padding:12px;">还没有自定义群组，可在上方新建并分配 Bot。</div>'
+    return html
+  }
+
+  for (const group of draftGroups) {
+    html += `<div class="manager-card" data-mgr-group="${escapeHtml(group.id)}">`
+    html += `<div class="manager-card-top">`
+    html += `<input class="manager-icon-input" data-mgr-icon="${escapeHtml(group.id)}" value="${escapeHtml(group.icon)}" maxlength="4" />`
+    html += `<input class="manager-name-input" data-mgr-name="${escapeHtml(group.id)}" value="${escapeHtml(group.name)}" placeholder="群组名称" />`
+    html += `<button type="button" class="danger-btn" data-mgr-delete="${escapeHtml(group.id)}">删除</button>`
+    html += `</div>`
+    html += `<div class="member-chips">`
+    for (const bot of allBots) {
+      const assigned = group.botIds.includes(bot.id)
+      const chipAvatar = renderAvatarInnerHtml(bot, snapshot, avatarCache, true)
+      html += `<button type="button" class="member-chip ${assigned ? 'assigned' : ''}" data-mgr-toggle-bot="${escapeHtml(group.id)}::${escapeHtml(bot.id)}">${chipAvatar}${escapeHtml(bot.name)}</button>`
+    }
+    html += `</div>`
+    html += `</div>`
+  }
+  return html
+}
