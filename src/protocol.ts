@@ -36,6 +36,9 @@ export interface BotItem {
   unread: boolean
   lastActivityAt: number | null
   groupId: string | null
+  /** Bare ID of the unique botHome folder, never an arbitrary child workspace. */
+  folderWorkspaceId?: string | null
+  hostUnreachable?: boolean
 }
 
 export interface BotGroupMemberSession {
@@ -75,6 +78,7 @@ export interface HostNodeInfo {
   label: string
   count: number
   isRemote: boolean
+  unreachable?: boolean
 }
 
 export interface BotChatItem {
@@ -93,6 +97,7 @@ export interface BotsSnapshot {
   customGroups: CustomGroupConfig[]
   avatarAssets: Record<string, string>
   hosts: HostNodeInfo[]
+  unreachableHosts?: string[]
   counts: StatusCounts
   updatedAt: number
   warnings: string[]
@@ -104,17 +109,25 @@ export interface OpenChatInput {
   botId?: string
   host?: string
   chatId?: string
+  /** Optional panel hint. The worker verifies it against live CLI data. */
+  folderWorkspaceId?: string
 }
 
 export interface OpenChatOutput {
   ok: boolean
   targetType?: 'bot' | 'chat'
   chatId?: string
+  workspaceId?: string
   code?:
     | 'invalid_target_type'
     | 'group_proxy_session_blocked'
     | 'missing_bot'
     | 'no_active_chat'
+    | 'remote_host_unreachable'
+    | 'missing_workspace_id'
+    | 'workspace_mismatch'
+    | 'workspace_open_failed'
+    | 'focus_failed'
     | 'open_failed'
   message?: string
 }
@@ -167,8 +180,8 @@ export interface SaveCustomGroupsOutput {
 declare module 'orca' {
   interface PluginRequests {
     /** Fetch grouped bots, solo bots, host list, and realtime status counts. */
-    'bots.snapshot': { input?: { force?: boolean }; output: BotsSnapshot }
-    /** Open a bot's Home Chat or a specific chatId. */
+    'bots.snapshot': { input: { force?: boolean } | undefined; output: BotsSnapshot }
+    /** Open a local Home Chat, a paired Bot workspace, or an exact chatId. */
     'bots.openChat': { input: OpenChatInput; output: OpenChatOutput }
     /** Open an Orca Bot Group chat directly from a group header. */
     'bots.openGroupChat': { input: OpenGroupChatInput; output: OpenGroupChatOutput }

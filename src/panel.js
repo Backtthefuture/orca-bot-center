@@ -1,12 +1,13 @@
 // Browser frame controller for Bot Command Center HTML panel.
 import {
+  botOpenError,
   buildListChatsPayload,
   buildOpenChatPayload,
   buildOpenGroupChatPayload,
   createInitialPanelState,
+  findPanelBot,
   getAllBotsFromSnapshot,
   getVisibleSections,
-  isGroupMemberProxySessionId,
   renderChatsDrawerHtml,
   renderHostOptionsHtml,
   renderManagerHtml,
@@ -60,8 +61,8 @@ function persistView(view) {
   void orca.storage.set(STORAGE_VIEW_KEY, view).catch(() => {})
 }
 
-function findBotById(botId) {
-  return getAllBotsFromSnapshot(state.snapshot).find((b) => b.id === botId) || null
+function botFromCard(card) {
+  return findPanelBot(state.snapshot, card?.getAttribute('data-open-bot'), card?.getAttribute('data-bot-host'))
 }
 
 function findGroupById(groupId) {
@@ -151,20 +152,24 @@ async function fetchSnapshot(force = false) {
 }
 
 async function openBot(bot, chatId) {
-  if (!bot || typeof orca === 'undefined' || !orca?.plugin) return
-  if (chatId && isGroupMemberProxySessionId(chatId)) {
-    showToast('已拦截打开成员 Bot 的内部群组代理会话，请直接点击群组「进群聊」进入。', true)
+  const error = botOpenError(bot, chatId)
+  if (error) {
+    showToast(error, true)
     return
   }
-  state.selectedBotId = bot.id
-  state.selectedGroupId = null
-  render()
+  if (typeof orca === 'undefined' || !orca?.plugin) return
   try {
     const payload = buildOpenChatPayload(bot, chatId)
     const res = await orca.plugin.request('bots.openChat', payload)
     if (!res?.ok) {
       showToast(res?.message || `无法打开「${bot.name}」的会话`, true)
+      return
     }
+    state.selectedBotId = bot.id
+    state.selectedBotHost = bot.host
+    state.selectedGroupId = null
+    render()
+    if (res.message) showToast(res.message)
   } catch (err) {
     showToast(`打开会话失败：${err?.message || String(err)}`, true)
   }
@@ -178,6 +183,7 @@ async function openGroup(group) {
     if (res?.ok) {
       state.selectedGroupId = group.id
       state.selectedBotId = null
+      state.selectedBotHost = null
       render()
     } else {
       showToast(res?.message || `无法打开「${group.name}」群聊`, true)
@@ -189,7 +195,7 @@ async function openGroup(group) {
 
 async function toggleBotChats(bot) {
   if (!bot || typeof orca === 'undefined' || !orca?.plugin) return
-  if (state.expandedChatsBot && state.expandedChatsBot.id === bot.id) {
+  if (state.expandedChatsBot?.id === bot.id && state.expandedChatsBot.host === bot.host) {
     state.expandedChatsBot = null
     state.expandedChats = []
     state.expandedChatsError = ''
@@ -206,6 +212,7 @@ async function toggleBotChats(bot) {
   try {
     const payload = buildListChatsPayload(bot)
     const res = await orca.plugin.request('bots.listChats', payload)
+    if (state.expandedChatsBot !== bot) return
     state.expandedChatsLoading = false
     if (res?.ok) {
       state.expandedChats = res.chats || []
@@ -213,6 +220,7 @@ async function toggleBotChats(bot) {
       state.expandedChatsError = res?.message || '拉取会话失败'
     }
   } catch (err) {
+    if (state.expandedChatsBot !== bot) return
     state.expandedChatsLoading = false
     state.expandedChatsError = err?.message || String(err)
   }
@@ -321,8 +329,9 @@ elPanelScroll?.addEventListener('click', (e) => {
   const chatsBtn = e.target.closest('[data-chats-bot]')
   if (chatsBtn) {
     e.stopPropagation()
-    const bot = findBotById(chatsBtn.getAttribute('data-chats-bot'))
+    const bot = botFromCard(chatsBtn.closest('[data-open-bot]'))
     if (bot) void toggleBotChats(bot)
+    else showToast(botOpenError(bot), true)
     return
   }
 
@@ -347,8 +356,7 @@ elPanelScroll?.addEventListener('click', (e) => {
 
   const botEl = e.target.closest('[data-open-bot]')
   if (botEl) {
-    const bot = findBotById(botEl.getAttribute('data-open-bot'))
-    if (bot) void openBot(bot)
+    void openBot(botFromCard(botEl))
   }
 })
 
@@ -362,7 +370,8 @@ elChatsDrawer?.addEventListener('click', (e) => {
   const item = e.target.closest('[data-open-chat-id]')
   if (item && state.expandedChatsBot) {
     const chatId = item.getAttribute('data-open-chat-id')
-    void openBot(state.expandedChatsBot, chatId || undefined)
+    if (!chatId?.trim()) return showToast('缺少目标会话 ID，请刷新会话列表。', true)
+    void openBot(state.expandedChatsBot, chatId)
   }
 })
 

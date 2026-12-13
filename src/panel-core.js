@@ -11,7 +11,7 @@ export const STATUS_LABELS = {
 export const GROUP_MEMBER_PROXY_SESSION_PREFIX = 'bot-group-member-'
 
 export function isGroupMemberProxySessionId(sessionId) {
-  return typeof sessionId === 'string' && sessionId.trim().startsWith(GROUP_MEMBER_PROXY_SESSION_PREFIX)
+  return typeof sessionId === 'string' && sessionId.trim().replace(/^chat:/, '').startsWith(GROUP_MEMBER_PROXY_SESSION_PREFIX)
 }
 
 export function escapeHtml(value) {
@@ -30,6 +30,7 @@ export function createInitialPanelState(defaultView = 'grid') {
     hostFilter: 'all',
     search: '',
     selectedBotId: null,
+    selectedBotHost: null,
     selectedGroupId: null,
     collapsed: {},
     managerOpen: false,
@@ -42,6 +43,21 @@ export function createInitialPanelState(defaultView = 'grid') {
     loading: true,
     snapshot: null
   }
+}
+
+export function botOpenError(bot, chatId) {
+  if (!bot) return '未找到对应的 Bot，请刷新列表后重试。'
+  if (isGroupMemberProxySessionId(chatId)) {
+    return '已拦截打开成员 Bot 的内部群组代理会话，请直接点击群组「进群聊」进入。'
+  }
+  if (!bot.isRemote && (!bot.host || bot.host === 'local')) return ''
+  if (!bot.host || bot.host === 'local') return '缺少远端节点信息，请刷新 Bot 列表后重试。'
+  const node = bot.hostLabel || bot.host
+  if (bot.hostUnreachable) return `远端节点 ${node} 离线或不可达，请检查连接后刷新。`
+  if (!chatId && (typeof bot.folderWorkspaceId !== 'string' || !bot.folderWorkspaceId.trim())) {
+    return `节点 ${node} 上的「${bot.name}」缺少主工作区 ID，请确认已同步后刷新。`
+  }
+  return ''
 }
 
 export function buildOpenChatPayload(bot, chatId) {
@@ -58,6 +74,8 @@ export function buildOpenChatPayload(bot, chatId) {
   }
   if (trimmedChatId) {
     payload.chatId = trimmedChatId
+  } else if (payload.host && payload.host !== 'local' && typeof bot.folderWorkspaceId === 'string' && bot.folderWorkspaceId.trim()) {
+    payload.folderWorkspaceId = bot.folderWorkspaceId.trim()
   }
   return payload
 }
@@ -184,6 +202,17 @@ export function getAllBotsFromSnapshot(snapshot) {
   return list
 }
 
+export function findPanelBot(snapshot, id, host) {
+  const matches = getAllBotsFromSnapshot(snapshot).filter((bot) => bot.id === id && bot.host === host)
+  return matches.length === 1 ? matches[0] : null
+}
+
+function botStatusLabel(bot) {
+  if (bot.hostUnreachable) return '节点离线'
+  if (bot.isRemote && !bot.folderWorkspaceId) return '待同步'
+  return STATUS_LABELS[bot.status] || bot.status
+}
+
 export function shortHostBadge(hostLabel) {
   if (!hostLabel) return '远端'
   if (/^\d+\.\d+\.\d+\.\d+$/.test(hostLabel)) {
@@ -226,6 +255,10 @@ export function renderSectionsHtml(sections, state) {
     return '<div class="empty-state">正在加载 Bot 列表…</div>'
   }
   if (!sections.length) {
+    const host = state.snapshot?.hosts?.find((h) => h.id === state.hostFilter)
+    if (host?.unreachable) {
+      return `<div class="empty-state">节点 ${escapeHtml(host.label)} 离线或不可达，请检查连接后刷新。</div>`
+    }
     return '<div class="empty-state">没有匹配的 Bot</div>'
   }
 
@@ -285,10 +318,10 @@ export function renderSectionsHtml(sections, state) {
     if (state.view === 'grid') {
       html += `<div class="bot-container bot-grid">`
       for (const bot of section.bots) {
-        const sel = bot.id === state.selectedBotId ? 'selected' : ''
+        const sel = bot.id === state.selectedBotId && bot.host === state.selectedBotHost ? 'selected' : ''
         const paused = bot.status === 'paused' ? 'paused-card' : ''
-        const titleAttr = escapeHtml(`${bot.name}${bot.specialty ? '：' + bot.specialty : ''}`)
-        html += `<div class="bot-card ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" title="${titleAttr}">`
+        const titleAttr = escapeHtml(botOpenError(bot) || `${bot.name}${bot.specialty ? '：' + bot.specialty : ''}`)
+        html += `<div class="bot-card ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" data-bot-host="${escapeHtml(bot.host)}" title="${titleAttr}">`
         if (bot.isRemote) {
           html += `<span class="remote-tag" title="远端节点：${escapeHtml(bot.hostLabel)}">${escapeHtml(shortHostBadge(bot.hostLabel))}</span>`
         }
@@ -302,18 +335,18 @@ export function renderSectionsHtml(sections, state) {
         html += `<span class="status-badge-dot ${escapeHtml(bot.status)}"></span>`
         html += `</div>`
         html += `<div class="card-name"><span>${escapeHtml(bot.name)}</span></div>`
-        html += `<div class="card-meta">${escapeHtml(STATUS_LABELS[bot.status] || bot.status)}</div>`
+        html += `<div class="card-meta">${escapeHtml(botStatusLabel(bot))}</div>`
         html += `</div>`
       }
       html += `</div>`
     } else {
       html += `<div class="bot-container bot-list">`
       for (const bot of section.bots) {
-        const sel = bot.id === state.selectedBotId ? 'selected' : ''
+        const sel = bot.id === state.selectedBotId && bot.host === state.selectedBotHost ? 'selected' : ''
         const paused = bot.status === 'paused' ? 'paused-card' : ''
         const avatarBg = bot.avatarColor || bot.accentColor
         const avatarInner = renderAvatarInnerHtml(bot, state.snapshot, state.avatarCache, false)
-        html += `<div class="bot-row ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" title="${escapeHtml(bot.specialty || bot.name)}">`
+        html += `<div class="bot-row ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" data-bot-host="${escapeHtml(bot.host)}" title="${escapeHtml(botOpenError(bot) || bot.specialty || bot.name)}">`
         html += `<div class="row-avatar" style="background:${escapeHtml(avatarBg)}">${avatarInner}</div>`
         html += `<div class="row-main">`
         html += `<div class="row-top">`
@@ -325,7 +358,7 @@ export function renderSectionsHtml(sections, state) {
         html += `<div class="row-desc">${escapeHtml(bot.specialty || bot.agent)}</div>`
         html += `</div>`
         html += `<div class="row-right">`
-        html += `<span class="row-status-text"><span class="dot ${escapeHtml(bot.status)}"></span>${escapeHtml(STATUS_LABELS[bot.status] || bot.status)}</span>`
+        html += `<span class="row-status-text"><span class="dot ${escapeHtml(bot.status)}"></span>${escapeHtml(botStatusLabel(bot))}</span>`
         html += `<button type="button" class="row-chats-btn" data-chats-bot="${escapeHtml(bot.id)}" title="查看历史会话">${bot.chatsCount} 会话 ▾</button>`
         html += `</div>`
         html += `</div>`
@@ -360,7 +393,7 @@ export function renderHostOptionsHtml(hosts, activeHost) {
   for (const h of hosts || []) {
     const selected = activeHost === h.id ? ' selected' : ''
     options.push(
-      `<option value="${escapeHtml(h.id)}"${selected}>${escapeHtml(h.label)} (${h.count})</option>`
+      `<option value="${escapeHtml(h.id)}"${selected}>${escapeHtml(h.label)} (${h.count})${h.unreachable ? ' · 离线' : ''}</option>`
     )
   }
   return options.join('')

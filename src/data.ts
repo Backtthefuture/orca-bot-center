@@ -44,10 +44,20 @@ export interface WorktreeAgentRecord {
 }
 
 export interface WorktreeRecord {
+  // The CLI invocation is scoped to this environment. A paired server reports
+  // its own folders with hostId "local", just like the desktop does.
+  sourceHost?: string
+  workspaceKind?: string | null
   worktreeId?: string
+  folderWorkspaceId?: string | null
   bot?: string | null
+  botId?: string | null
   botHome?: boolean
+  isArchived?: boolean
   hostId?: string | null
+  environment?: { id?: string | null; name?: string | null } | null
+  address?: { environment?: string; worktree?: string } | null
+  addressUnavailable?: string | null
   status?: string | null
   unread?: boolean
   lastActivityAt?: number | null
@@ -112,7 +122,7 @@ export const DEFAULT_MASCOT_BG_COLOR = '#b3dbf4'
 export const GROUP_MEMBER_PROXY_SESSION_PREFIX = 'bot-group-member-'
 
 export function isGroupMemberProxySessionId(sessionId: string | null | undefined): boolean {
-  return typeof sessionId === 'string' && sessionId.trim().startsWith(GROUP_MEMBER_PROXY_SESSION_PREFIX)
+  return typeof sessionId === 'string' && sessionId.trim().replace(/^chat:/, '').startsWith(GROUP_MEMBER_PROXY_SESSION_PREFIX)
 }
 
 export function isGroupProxyPrompt(text: string | null | undefined): boolean {
@@ -145,7 +155,7 @@ export function deriveBotVisual(name: string, avatar: string | null, specialty: 
   else if (/开源|github|周榜/.test(text)) emoji = '🚀'
   else if (/降噪|音频|播客/.test(text)) emoji = '🔇'
   else if (/微信|群聊|聊天|社群/.test(text)) emoji = '💬'
-  else if (/宠物|咔哒|学习|英语/.test(text)) emoji = '🐾'
+  else if (/宠物|学习|英语/.test(text)) emoji = '🐾'
   else if (/热点|追踪|资讯|雷达|新闻/.test(text)) emoji = '📡'
   else if (/插件|plugin/.test(text)) emoji = '✨'
   else if (/人生|规划|战略/.test(text)) emoji = '🧭'
@@ -166,22 +176,30 @@ export function deriveShortName(name: string): string {
   return `${trimmed.slice(0, 6)}…`
 }
 
-export function parseBotListJson(rawJson: string): RawBotEntry[] {
+function readCliResult(rawJson: string): Record<string, unknown> | null {
   let parsed: unknown
   try {
     parsed = JSON.parse(rawJson)
   } catch {
-    return []
+    return null
   }
-  if (!parsed || typeof parsed !== 'object') return []
+  if (!parsed || typeof parsed !== 'object') return null
   const obj = parsed as Record<string, unknown>
-  const result = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as Record<string, unknown>
-  const list = Array.isArray(result.bots) ? result.bots : []
+  if (obj.ok === false) return null
+  return obj.result && typeof obj.result === 'object' ? obj.result as Record<string, unknown> : obj
+}
+
+export function parseBotRosterJson(rawJson: string, scopedHost?: string): { bots: RawBotEntry[]; unreachableHosts: string[] } | null {
+  const result = readCliResult(rawJson)
+  if (!Array.isArray(result?.bots)) return null
 
   const entries: RawBotEntry[] = []
-  for (const item of list) {
+  for (const item of result.bots) {
     if (!item || typeof item !== 'object') continue
     const b = item as Record<string, unknown>
+    // On --environment the server's own Bots have no routing metadata.
+    // Never rebind a forwarded Bot or a synthetic name-only identity to it.
+    if (scopedHost && (b.server != null || b.client != null || typeof b.id !== 'string' || !b.id.trim())) continue
     const name = typeof b.name === 'string' ? b.name.trim() : ''
     if (!name) continue
     const id = typeof b.id === 'string' && b.id.trim() ? b.id.trim() : `name:${name}`
@@ -191,8 +209,8 @@ export function parseBotListJson(rawJson: string): RawBotEntry[] {
     const server = b.server && typeof b.server === 'object' ? (b.server as Record<string, unknown>) : null
     const remoteHost = server && typeof server.on === 'string' && server.on.trim() ? server.on.trim() : ''
     const remoteLabel = server && typeof server.name === 'string' && server.name.trim() ? server.name.trim() : remoteHost
-    const host = remoteHost || 'local'
-    const hostLabel = remoteHost ? remoteLabel : '本机'
+    const host = scopedHost || remoteHost || 'local'
+    const hostLabel = scopedHost || (remoteHost ? remoteLabel : '本机')
     const chatsObj = b.chats && typeof b.chats === 'object' ? (b.chats as Record<string, unknown>) : null
     const chatsCount = chatsObj && typeof chatsObj.count === 'number' && Number.isFinite(chatsObj.count) ? chatsObj.count : 1
     const hasHomeChat = chatsObj && typeof chatsObj.home === 'boolean' ? chatsObj.home : true
@@ -209,7 +227,81 @@ export function parseBotListJson(rawJson: string): RawBotEntry[] {
       hasHomeChat
     })
   }
-  return entries
+  return { bots: entries, unreachableHosts: parseUnreachableHosts(result.unreachable) }
+}
+
+export function parseBotListJson(rawJson: string): RawBotEntry[] {
+  return parseBotRosterJson(rawJson)?.bots ?? []
+}
+
+function parseUnreachableHosts(list: unknown): string[] {
+  if (!Array.isArray(list)) return []
+  const names: string[] = []
+  for (const item of list) {
+    if (typeof item === 'string' && item.trim()) {
+      names.push(item.trim())
+    } else if (item && typeof item === 'object') {
+      const host = item as Record<string, unknown>
+      const name = [host.on, host.name, host.id].find((s): s is string => typeof s === 'string' && !!s.trim())
+      if (name) names.push(name.trim())
+    }
+  }
+  return Array.from(new Set(names.filter((name) => name !== 'local')))
+}
+
+export function parseUnreachableHostsJson(rawJson: string): string[] {
+  return parseUnreachableHosts(readCliResult(rawJson)?.unreachable)
+}
+
+export function normalizeFolderWorkspaceSelector(raw: string | null | undefined): string | null {
+  if (typeof raw !== 'string') return null
+  const id = raw.trim().replace(/^folder:/, '')
+  if (!/^[a-zA-Z0-9_-]+$/.test(id) || isGroupMemberProxySessionId(id)) return null
+  return `folder:${id}`
+}
+
+type BotIdentity = { name: string; host: string; id?: string }
+
+export function matchesBotWorktree(bot: BotIdentity, w: WorktreeRecord): boolean {
+  if (w.sourceHost && w.sourceHost !== bot.host) return false
+  if (!w.bot || w.bot !== bot.name) return false
+  if (w.botId && w.botId !== bot.id) return false
+  const envName = typeof w.environment?.name === 'string' ? w.environment.name.trim() : ''
+  const envId = typeof w.environment?.id === 'string' ? w.environment.id.trim() : ''
+  if (bot.host === 'local') {
+    if (envName && envName !== 'local') return false
+    if (envId && envId !== 'local') return false
+    return !w.hostId || w.hostId === 'local'
+  }
+  if (envName === 'local' || envId === 'local') return false
+  if (envName || envId) {
+    if (envName !== bot.host && envId !== bot.host && `runtime:${envId}` !== bot.host) return false
+    return !w.hostId || w.hostId === 'local' || w.hostId === bot.host ||
+      (!!envId && (w.hostId === envId || w.hostId === `runtime:${envId}`))
+  }
+  return w.hostId === bot.host || (w.sourceHost === bot.host && (!w.hostId || w.hostId === 'local'))
+}
+
+export function findBotHomeFolderWorkspaceId(
+  bot: BotIdentity,
+  worktrees: readonly WorktreeRecord[]
+): string | null {
+  const homes = worktrees.filter((w) => w.botHome === true && !w.isArchived && matchesBotWorktree(bot, w))
+  if (homes.length !== 1) return null
+  const home = homes[0]
+  if (home.workspaceKind && home.workspaceKind !== 'folder-workspace') return null
+  if (home.addressUnavailable || home.address === null) return null
+  if (!home.workspaceKind && !home.folderWorkspaceId &&
+    !(typeof home.worktreeId === 'string' && home.worktreeId.startsWith('folder:'))) return null
+  const selector = normalizeFolderWorkspaceSelector(home.folderWorkspaceId ?? home.worktreeId)
+  if (!selector || (home.worktreeId && normalizeFolderWorkspaceSelector(home.worktreeId) !== selector)) return null
+  if (home.address && home.address.worktree !== selector) return null
+  if (home.address?.environment && home.address.environment !== (home.environment?.id || bot.host)) return null
+  if (worktrees.some((w) => w !== home && normalizeFolderWorkspaceSelector(w.folderWorkspaceId ?? w.worktreeId) === selector)) {
+    return null
+  }
+  // Bot and group snapshots use bare folder IDs. Only the Host API takes a selector.
+  return selector.slice('folder:'.length)
 }
 
 export function parseBotListText(text: string): RawBotEntry[] {
@@ -269,30 +361,23 @@ export function parseBotListText(text: string): RawBotEntry[] {
   return entries
 }
 
-export function parseWorktreePsJson(rawJson: string): WorktreeRecord[] {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawJson)
-  } catch {
-    return []
-  }
-  if (!parsed || typeof parsed !== 'object') return []
-  const obj = parsed as Record<string, unknown>
-  const result = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as Record<string, unknown>
-  return Array.isArray(result.worktrees) ? (result.worktrees as WorktreeRecord[]) : []
+export function parseWorktreePageJson(rawJson: string, sourceHost?: string) {
+  const result = readCliResult(rawJson)
+  if (!Array.isArray(result?.worktrees)) return null
+  const worktrees: WorktreeRecord[] = result.worktrees
+    .filter((w) => w && typeof w === 'object')
+    .map((w) => sourceHost ? { ...w, sourceHost } : w)
+  const totalCount = typeof result.totalCount === 'number' && Number.isSafeInteger(result.totalCount) ? result.totalCount : 0
+  return { worktrees, truncated: result.truncated === true, totalCount }
+}
+
+export function parseWorktreePsJson(rawJson: string, sourceHost?: string): WorktreeRecord[] {
+  return parseWorktreePageJson(rawJson, sourceHost)?.worktrees ?? []
 }
 
 export function parseBotChatsJson(rawJson: string): BotChatItem[] {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(rawJson)
-  } catch {
-    return []
-  }
-  if (!parsed || typeof parsed !== 'object') return []
-  const obj = parsed as Record<string, unknown>
-  const result = (obj.result && typeof obj.result === 'object' ? obj.result : obj) as Record<string, unknown>
-  const chats = Array.isArray(result.chats) ? result.chats : []
+  const result = readCliResult(rawJson)
+  const chats = Array.isArray(result?.chats) ? result.chats : []
 
   const items: BotChatItem[] = []
   for (const raw of chats) {
@@ -451,7 +536,7 @@ export function normalizeCustomGroups(raw: unknown): CustomGroupConfig[] {
 }
 
 function mapAgentStateToBotStatus(state: string | null | undefined): BotStatus | null {
-  if (!state) return null
+  if (typeof state !== 'string' || !state) return null
   const s = state.toLowerCase()
   if (s === 'blocked' || s === 'waiting' || s === 'permission') return 'waiting'
   if (s === 'working' || s === 'running') return 'working'
@@ -474,11 +559,7 @@ export function inferBotStatus(
   let lastActivityAt: number | null = null
   let inferred: BotStatus = bot.paused ? 'paused' : 'idle'
 
-  const botWorktrees = worktrees.filter((w) => {
-    if (!w.bot || w.bot !== bot.name) return false
-    if (bot.host === 'local') return !w.hostId || w.hostId === 'local'
-    return w.hostId === bot.host
-  })
+  const botWorktrees = worktrees.filter((w) => matchesBotWorktree(bot, w))
 
   const botWorktreeIds = new Set<string>()
   for (const wt of botWorktrees) {
@@ -491,6 +572,7 @@ export function inferBotStatus(
     }
     if (!bot.paused && Array.isArray(wt.agents)) {
       for (const ag of wt.agents) {
+        if (!ag || typeof ag !== 'object') continue
         const st = mapAgentStateToBotStatus(ag.state) ?? mapAgentStateToBotStatus(ag.mainAgent?.state)
         if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
           inferred = st
@@ -553,15 +635,19 @@ export function buildBotsSnapshot(params: {
   liveSignals: readonly LiveAgentSignal[]
   dbGroups: readonly ParsedDbGroup[]
   customGroups: readonly CustomGroupConfig[]
+  unreachableHosts?: readonly string[]
   warnings?: readonly string[]
   now?: number
 }): BotsSnapshot {
   const { rawBots, localMetaById, localMetaByName, worktrees, liveSignals, dbGroups, customGroups } = params
+  const unreachableSet = new Set(
+    (params.unreachableHosts ?? []).map((h) => h.trim()).filter((h) => h.length > 0 && h !== 'local')
+  )
   const usedAvatarAssets: Record<string, string> = {}
   const lookupAsset = (key: string): string | undefined => {
     if (!params.avatarAssets) return undefined
     if (params.avatarAssets instanceof Map) return params.avatarAssets.get(key)
-    return params.avatarAssets[key]
+    return (params.avatarAssets as Record<string, string>)[key]
   }
 
   const items: BotItem[] = rawBots.map((raw) => {
@@ -571,6 +657,11 @@ export function buildBotsSnapshot(params: {
     const { emoji, accentColor } = deriveBotVisual(raw.name, avatar, raw.specialty)
     const { status, unread, lastActivityAt } = inferBotStatus(raw, worktrees, liveSignals)
     const isRemote = raw.host !== 'local'
+    const hostUnreachable = isRemote && unreachableSet.has(raw.host)
+    // Current CLI worktree summaries identify bots by name, not by bot UUID.
+    // A name must be unique on the requested host before it can identify a Home.
+    const ambiguous = isRemote && rawBots.some((b) => b !== raw && b.host === raw.host && b.name === raw.name)
+    const folderWorkspaceId = hostUnreachable || ambiguous ? null : findBotHomeFolderWorkspaceId(raw, worktrees)
 
     let avatarKey: string | null = null
     if (meta?.avatarDataUrl) {
@@ -617,7 +708,9 @@ export function buildBotsSnapshot(params: {
       status,
       unread,
       lastActivityAt,
-      groupId: null
+      groupId: null,
+      folderWorkspaceId,
+      hostUnreachable
     }
   })
 
@@ -695,7 +788,22 @@ export function buildBotsSnapshot(params: {
         id: bot.host,
         label: bot.hostLabel,
         count: 1,
-        isRemote: bot.isRemote
+        isRemote: bot.isRemote,
+        ...(bot.hostUnreachable ? { unreachable: true } : {})
+      })
+    }
+  }
+  for (const hostName of unreachableSet) {
+    const existing = hostMap.get(hostName)
+    if (existing) {
+      existing.unreachable = true
+    } else {
+      hostMap.set(hostName, {
+        id: hostName,
+        label: hostName,
+        count: 0,
+        isRemote: true,
+        unreachable: true
       })
     }
   }
@@ -710,6 +818,7 @@ export function buildBotsSnapshot(params: {
     customGroups: customGroups.map((g) => ({ ...g, botIds: [...g.botIds] })),
     avatarAssets: usedAvatarAssets,
     hosts,
+    unreachableHosts: Array.from(unreachableSet),
     counts: countStatuses(items),
     updatedAt: params.now ?? Date.now(),
     warnings: [...(params.warnings ?? [])]

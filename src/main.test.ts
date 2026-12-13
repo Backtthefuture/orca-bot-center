@@ -3,14 +3,365 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   buildBotsSnapshot,
+  findBotHomeFolderWorkspaceId,
   formatStatusBarSummary,
   inferBotStatus,
   parseBotChatsJson,
   parseBotListJson,
   parseBotListText,
-  parseDbBotGroups
+  parseDbBotGroups,
+  parseUnreachableHostsJson,
+  type WorktreeRecord
 } from './data'
 import { activateWithDeps, deactivate, type WorkerDeps } from './main'
+
+const pairedHost = '192.0.2.42'
+const pairedBot = { id: 'bot-b', name: '示例阅读助手', server: { name: pairedHost, on: pairedHost } }
+const pairedHome: WorktreeRecord = {
+  worktreeId: 'folder:paired-home',
+  workspaceKind: 'folder-workspace',
+  bot: pairedBot.name,
+  botHome: true,
+  hostId: 'local',
+  environment: { id: 'env-1', name: pairedHost },
+  address: { environment: 'env-1', worktree: 'folder:paired-home' }
+}
+const pairedInput = {
+  targetType: 'bot' as const, botId: pairedBot.id, botName: pairedBot.name, host: pairedHost
+}
+
+function cliJson(result: unknown): string {
+  return JSON.stringify({ ok: true, result })
+}
+
+async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli']) {
+  return mountWorker({
+    default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
+      enablePolling: false,
+      remoteTimeoutMs: 50,
+      readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
+      readMascotAssets: async () => new Map(),
+      readDbBotGroups: async () => [],
+      runOrcaCli
+    }),
+    deactivate
+  }, {
+    host: mockHost({ results: {
+      'agents.list': { agents: [] },
+      'statusBar.update': { ok: true },
+      'workspace.open': { opened: true }
+    } })
+  })
+}
+
+test('requires a unique, addressable botHome on the exact node, never a child or group folder', () => {
+  const identity = { id: pairedBot.id, name: pairedBot.name, host: pairedHost }
+  const otherHost = { ...pairedHome, environment: { name: 'other' }, worktreeId: 'folder:other' }
+  const child = { ...pairedHome, botHome: false, worktreeId: 'folder:child' }
+  assert.equal(findBotHomeFolderWorkspaceId(identity, [otherHost, child, pairedHome]), 'paired-home')
+  assert.equal(findBotHomeFolderWorkspaceId(identity, [otherHost, child]), null)
+  assert.equal(findBotHomeFolderWorkspaceId(identity, [pairedHome, { ...pairedHome, bot: '同 ID 的其他 Bot' }]), null)
+  assert.equal(findBotHomeFolderWorkspaceId(identity, [pairedHome, { ...pairedHome, worktreeId: 'folder:two' }]), null)
+  for (const invalid of [
+    { sourceHost: 'local' }, { environment: { id: 'local', name: 'local' } },
+    { hostId: 'runtime:someone-else' }, { botId: 'different-bot' }, { bot: '示例阅读助手2' },
+    { isArchived: true }, { botHome: false }, { workspaceKind: 'worktree' },
+    { address: null }, { addressUnavailable: 'duplicate-folder-id' },
+    { address: { worktree: 'folder:other' } }, { address: { environment: 'env-2', worktree: pairedHome.worktreeId } },
+    { folderWorkspaceId: 'other' }, { worktreeId: 'folder:' }, { worktreeId: 'folder:folder:id' },
+    { worktreeId: 'folder:bot-group-member-1' }, { worktreeId: 'repo::/folder' }
+  ]) {
+    assert.equal(findBotHomeFolderWorkspaceId(identity, [{ ...pairedHome, ...invalid }]), null)
+  }
+  assert.equal(findBotHomeFolderWorkspaceId(identity, [{
+    ...pairedHome, worktreeId: undefined, folderWorkspaceId: 'paired-home', botId: pairedBot.id
+  }]), 'paired-home')
+  assert.deepEqual(parseUnreachableHostsJson(cliJson({ unreachable: ['Node A', { name: 'Node A' }, { on: 'Node B' }, '', 'local'] })), ['Node A', 'Node B'])
+})
+
+test('fetches once per reachable node, isolates timeouts and preserves local and offline state', async () => {
+  const calls: string[] = []
+  const local = { name: pairedBot.name, id: 'same-name-local' }
+  const worker = await mountRoutingWorker(async (args, timeout) => {
+    const node = args.includes('--environment') ? args[args.indexOf('--environment') + 1] : 'local'
+    if (args[1] === 'list') return cliJson({
+      bots: [
+        local, pairedBot, { ...pairedBot, id: 'no-home', name: '无主工作区' },
+        { ...pairedBot, id: 'offline', server: { on: 'env-offline', name: 'Offline Node' } },
+        { ...pairedBot, id: 'timeout', server: { on: 'slow' } },
+        { ...pairedBot, id: 'failure', server: { on: 'broken' } }
+      ],
+      unreachable: [{ name: 'Offline Node' }, { name: 'empty-node' }]
+    })
+    calls.push(node)
+    if (node === 'local') return cliJson({ worktrees: [{
+      bot: local.name, hostId: 'local', botHome: true, worktreeId: 'folder:here', agents: [{ state: 'waiting' }]
+    }] })
+    assert.equal(timeout, 50)
+    if (node === 'slow') return new Promise<string>(() => {})
+    if (node === 'broken') throw new Error('connection refused')
+    return cliJson({ worktrees: [{ ...pairedHome, agents: [{ state: 'working' }] }] })
+  })
+  const snapshot = await worker.request('bots.snapshot', { force: true })
+  assert.deepEqual(calls.sort(), [pairedHost, 'broken', 'local', 'slow'].sort())
+  assert.deepEqual(snapshot.unreachableHosts?.sort(), ['broken', 'empty-node', 'env-offline', 'slow'])
+  assert.ok(snapshot.hosts.some((h) => h.id === 'empty-node' && h.unreachable && h.count === 0))
+  assert.ok(snapshot.hosts.some((h) => h.id === 'env-offline' && h.unreachable && h.count === 1))
+  const byId = (id: string) => snapshot.soloBots.find((bot) => bot.id === id)
+  assert.equal(byId(local.id)?.status, 'waiting')
+  assert.equal(byId(local.id)?.folderWorkspaceId, 'here')
+  assert.equal(byId(pairedBot.id)?.status, 'working')
+  assert.equal(byId(pairedBot.id)?.folderWorkspaceId, 'paired-home')
+  assert.equal(byId('no-home')?.hostUnreachable, false)
+  assert.equal(byId('no-home')?.folderWorkspaceId, null)
+  for (const id of ['timeout', 'failure', 'offline']) {
+    assert.equal(byId(id)?.hostUnreachable, true)
+    assert.equal(byId(id)?.folderWorkspaceId, null)
+  }
+  await worker.deactivate()
+})
+
+test('retries a transient roster read only on the requested node, within one budget, and opens once', async () => {
+  const native = { id: pairedBot.id, name: pairedBot.name }
+  for (const fault of ['timeout', 'exception', 'reset', 'incomplete']) {
+    const calls: string[][] = []
+    const limits: number[] = []
+    let finishLate: ((raw: string) => void) | undefined
+    const worker = await mountRoutingWorker(async (args, limit) => {
+      calls.push(args)
+      if (args[1] === 'ps') return cliJson({ worktrees: [pairedHome] })
+      limits.push(limit ?? 0)
+      if (calls.length === 1) {
+        if (fault === 'timeout') return new Promise<string>((resolve) => {
+          const watchdog = setTimeout(() => resolve(cliJson({ bots: [] })), 250)
+          finishLate = (raw) => { clearTimeout(watchdog); resolve(raw) }
+        })
+        if (fault === 'exception') throw new Error('temporary read failure')
+        if (fault === 'reset') throw Object.assign(new Error('reset'), { code: 'ECONNRESET' })
+        return '{"ok":true,"result":'
+      }
+      // The same Bot on its own server has no server.on. Ignore forwarded peers.
+      return cliJson({ bots: [native, { ...pairedBot, server: { on: 'elsewhere' } }] })
+    })
+    const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
+    finishLate?.(cliJson({ bots: [pairedBot] }))
+    await Promise.resolve()
+    assert.deepEqual(result, { ok: true, targetType: 'bot', workspaceId: 'folder:paired-home' })
+    assert.deepEqual(calls, [
+      ['bot', 'list', '--json'],
+      ['bot', 'list', '--json', '--environment', pairedHost],
+      ['worktree', 'ps', '--json', '--environment', pairedHost]
+    ])
+    assert.ok(limits.every((ms) => ms > 0) && limits[0] + limits[1] <= 50)
+    assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:paired-home' }])
+    await worker.deactivate()
+  }
+})
+
+test('never replaces a failed fresh roster with cached identity or retries a negative answer', async () => {
+  const native = { name: pairedBot.name, id: pairedBot.id }
+  const cases = [
+    { first: 'throw', next: 'throw', code: 'open_failed', reads: 2 },
+    { first: 'throw', next: 'hang', code: 'open_failed', reads: 2 },
+    { first: 'throw', next: cliJson({ bots: [], unreachable: [pairedHost] }), code: 'remote_host_unreachable', reads: 2 },
+    { first: 'throw', next: cliJson({ bots: [{ name: pairedBot.name }] }), code: 'missing_bot', reads: 2 },
+    { first: 'throw', next: cliJson({ bots: [{ ...native, id: 'replaced' }] }), code: 'missing_bot', reads: 2 },
+    { first: 'throw', next: cliJson({ bots: [{ ...native, server: { on: 'other' } }] }), code: 'missing_bot', reads: 2 },
+    { first: 'throw', next: cliJson({ bots: [{ ...native, client: { name: 'other' } }] }), code: 'missing_bot', reads: 2 },
+    { first: 'throw', next: cliJson({ bots: [native, native] }), code: 'missing_bot', reads: 2 },
+    { first: cliJson({ bots: [], unreachable: [pairedHost] }), code: 'remote_host_unreachable', reads: 1 },
+    { first: cliJson({ bots: [{ ...pairedBot, id: 'different' }] }), code: 'missing_bot', reads: 1 },
+    { first: cliJson({ bots: [] }), code: 'missing_bot', reads: 1 },
+    { first: '{"ok":false}', code: 'open_failed', reads: 1 },
+    { first: 'cli-denied', code: 'open_failed', reads: 1 },
+    { first: 'denied', code: 'open_failed', reads: 1 }
+  ]
+  for (const scenario of cases) {
+    let warmup = true
+    const calls: string[][] = []
+    const worker = await mountRoutingWorker(async (args) => {
+      if (warmup) return args[1] === 'list' ? cliJson({ bots: [pairedBot] })
+        : cliJson({ worktrees: args.includes('--environment') ? [pairedHome] : [] })
+      calls.push(args)
+      const reply = calls.length === 1 ? scenario.first : scenario.next
+      if (reply === 'throw') throw new Error('temporary read failure')
+      if (reply === 'hang') return new Promise<string>((resolve) => {
+        setTimeout(() => resolve(cliJson({ bots: [native] })), 150)
+      })
+      if (reply === 'cli-denied') throw Object.assign(new Error('refused'), { stdout: '{"ok":false}' })
+      if (reply === 'denied') throw Object.assign(new Error('denied'), { code: 'EACCES' })
+      return reply ?? cliJson({ bots: [native] })
+    })
+    const snap = await worker.request('bots.snapshot', { force: true })
+    assert.equal(snap.soloBots[0].folderWorkspaceId, 'paired-home')
+    warmup = false
+    const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
+    assert.equal(result.code, scenario.code)
+    assert.equal(calls.length, scenario.reads)
+    assert.ok(calls.every((args) => args[0] === 'bot' && args[1] === 'list'))
+    assert.equal(worker.host.callsOf('workspace.open').length, 0)
+    await worker.deactivate()
+  }
+})
+
+test('revalidates Bot identity and workspace on click, refusing stale and forged panel data', async () => {
+  let roster = [pairedBot]
+  let homes = [pairedHome]
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[1] === 'list') return cliJson({ bots: roster })
+    if (args[1] === 'ps') return cliJson({ worktrees: args.includes('--environment') ? homes : [] })
+    throw new Error('Unexpected chat fallback')
+  })
+  const snapshot = await worker.request('bots.snapshot', { force: true })
+  const oldId = snapshot.soloBots[0].folderWorkspaceId
+  assert.equal(oldId, 'paired-home')
+  homes = [{ ...pairedHome, worktreeId: 'folder:replacement', address: undefined }]
+  for (const folderWorkspaceId of [oldId!, 'folder:another-bot', 'folder:folder:replacement', '']) {
+    const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'workspace_mismatch')
+    assert.ok(result.message?.includes('刷新'))
+  }
+  for (const change of [{ botId: 'other-id' }, { botName: 'other-name' }, { host: 'other' }, { host: 'local' }]) {
+    const result = await worker.request('bots.openChat', { ...pairedInput, ...change })
+    assert.equal(result.code, 'missing_bot')
+  }
+  roster = [{ ...pairedBot, id: 'new-bot' }, pairedBot]
+  assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'missing_bot')
+  roster = [pairedBot]
+  homes = [{ ...pairedHome, botHome: false }]
+  const missing = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
+  assert.equal(missing.code, 'missing_workspace_id')
+  assert.ok(missing.message?.includes('主工作区 ID'))
+  assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  homes = [pairedHome]
+  const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'folder:paired-home' })
+  assert.deepEqual(result, { ok: true, targetType: 'bot', workspaceId: 'folder:paired-home' })
+  assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:paired-home' }])
+  await worker.deactivate()
+})
+
+test('reports unreachable nodes even with no Bot rows and rejects failed or malformed ps replies', async () => {
+  let offline = true
+  let output = ''
+  let requests = 0
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[1] === 'list') {
+      return offline ? cliJson({ bots: [], unreachable: [{ name: pairedHost }] }) : cliJson({ bots: [pairedBot] })
+    }
+    requests++
+    return output
+  })
+  const failed = await worker.request('bots.openChat', pairedInput)
+  assert.equal(failed.code, 'remote_host_unreachable')
+  assert.ok(failed.message?.includes('离线或不可达'))
+  assert.equal(requests, 0)
+  offline = false
+  for (output of ['bad JSON', '{"ok":false,"result":{"worktrees":[]}}', '{}']) {
+    const res = await worker.request('bots.openChat', pairedInput)
+    assert.equal(res.code, 'remote_host_unreachable')
+  }
+  assert.equal(requests, 3)
+  assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  await worker.deactivate()
+})
+
+test('never opens from a truncated or unverified Bot list and keeps malformed remote records isolated', async () => {
+  let roster = cliJson({ bots: [pairedBot] })
+  let page = cliJson({ worktrees: [pairedHome], truncated: true, totalCount: 400 })
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[1] === 'list') return roster
+    return args.includes('--environment') ? page : cliJson({ worktrees: [] })
+  })
+  const truncated = await worker.request('bots.openChat', pairedInput)
+  assert.equal(truncated.code, 'missing_workspace_id')
+  page = cliJson({ worktrees: [null, { ...pairedHome, agents: [null, { state: 1 }] }] })
+  const snapshot = await worker.request('bots.snapshot', { force: true })
+  assert.equal(snapshot.soloBots[0].folderWorkspaceId, 'paired-home')
+  roster = '{"ok":false}'
+  const unavailable = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
+  assert.equal(unavailable.code, 'open_failed')
+  assert.ok(unavailable.message?.includes('无法核实'))
+  assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  await worker.deactivate()
+})
+
+test('retries a truncated node page and requires the desktop to confirm workspace.open', async () => {
+  const commands: string[][] = []
+  const worker = await mountRoutingWorker(async (args) => {
+    commands.push(args)
+    if (args[1] === 'list') return cliJson({ bots: [pairedBot] })
+    if (!args.includes('--limit')) return cliJson({ worktrees: [], truncated: true, totalCount: 101 })
+    return cliJson({ worktrees: [pairedHome], truncated: false })
+  })
+  worker.host.respond('workspace.open', { opened: false })
+  const failed = await worker.request('bots.openChat', pairedInput)
+  assert.equal(failed.ok, false)
+  assert.equal(failed.code, 'workspace_open_failed')
+  // The real Host API schema rejects anything other than { opened: true }.
+  assert.ok(failed.message?.includes('无法打开节点') && failed.message.includes('已同步到本机桌面端'))
+  assert.deepEqual(commands[2], ['worktree', 'ps', '--json', '--environment', pairedHost, '--limit', '101'])
+  assert.equal(commands.length, 3)
+  assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:paired-home' }])
+  await worker.deactivate()
+})
+
+test('only reports focus for an exact active chat and never substitutes a paired workspace', async () => {
+  const opens: string[][] = []
+  let output = cliJson({ focused: false })
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[1] === 'list') return cliJson({ bots: [pairedBot, { id: 'local-bot', name: '本机助手' }] })
+    if (args[2] === 'open') {
+      opens.push(args)
+      return output
+    }
+    return cliJson({ chats: [
+      { id: 'home', home: true },
+      { id: 'history', home: false },
+      { id: 'closed', closed: true },
+      { id: 'hidden', lastAsked: 'You are responding in the shared group "private"' }
+    ] })
+  })
+  const local = { targetType: 'bot' as const, botName: '本机助手', botId: 'local-bot', host: 'local' }
+  const chat = { ...pairedInput, targetType: 'chat' as const, chatId: 'history' }
+  for (const chatId of ['unknown', 'closed', 'hidden', '']) {
+    const res = await worker.request('bots.openChat', { ...chat, chatId })
+    assert.equal(res.code, 'no_active_chat')
+    assert.ok(res.message?.includes('会话'))
+  }
+  const proxy = await worker.request('bots.openChat', { ...chat, chatId: 'chat:bot-group-member-secret' })
+  assert.equal(proxy.code, 'group_proxy_session_blocked')
+  const mixed = await worker.request('bots.openChat', { ...pairedInput, chatId: 'history' })
+  assert.equal(mixed.code, 'invalid_target_type')
+  assert.equal(opens.length, 0)
+  for (const input of [local, chat]) {
+    const res = await worker.request('bots.openChat', input)
+    assert.equal(res.ok, false)
+    assert.equal(res.code, 'focus_failed')
+    assert.ok(res.message?.includes('未确认聚焦'))
+  }
+  assert.deepEqual(opens, [
+    ['bot', 'chats', 'open', 'home', '--bot', local.botName, '--focus', '--json'],
+    ['bot', 'chats', 'open', 'history', '--bot', pairedBot.name, '--focus', '--json', '--environment', pairedHost]
+  ])
+  for (output of [
+    cliJson({}), cliJson({ focused: true, chatId: 'home' }), cliJson({ focused: true, opened: false }),
+    cliJson({ focused: true, chat: { id: 'home' } }), 'not JSON', '{"ok":false}'
+  ]) {
+    const res = await worker.request('bots.openChat', chat)
+    assert.equal(res.ok, false)
+    assert.ok(res.message?.includes('会话'))
+  }
+  output = cliJson({ focused: true, chatId: 'history' })
+  const history = await worker.request('bots.openChat', chat)
+  assert.equal(history.ok, true)
+  assert.equal(history.chatId, 'history')
+  assert.ok(history.message?.includes('远端节点'))
+  const localHistory = await worker.request('bots.openChat', { ...local, targetType: 'chat', chatId: 'history' })
+  assert.deepEqual(localHistory, { ok: true, chatId: 'history', targetType: 'chat' })
+  assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  await worker.deactivate()
+})
 
 test('parses bot list JSON and text fallback', () => {
   const jsonPayload = JSON.stringify({
@@ -19,19 +370,19 @@ test('parses bot list JSON and text fallback', () => {
       bots: [
         {
           id: 'bot-1',
-          name: 'VibeDNA开发',
+          name: '示例项目团队开发者',
           agent: 'claude',
           paused: false,
-          specialty: '负责 VibeDNA 产品开发',
+          specialty: '开发示例组件',
           chats: { count: 3, home: true }
         },
         {
           id: 'bot-2',
-          name: '黄叔精读',
+          name: '示例阅读助手',
           agent: 'claude',
           paused: true,
-          specialty: '内容流水线',
-          server: { name: '100.115.4.16', on: '100.115.4.16' }
+          specialty: '整理示例文章',
+          server: { name: '192.0.2.42', on: '192.0.2.42' }
         }
       ]
     }
@@ -41,31 +392,31 @@ test('parses bot list JSON and text fallback', () => {
   assert.equal(fromJson.length, 2)
   assert.equal(fromJson[0].host, 'local')
   assert.equal(fromJson[0].chatsCount, 3)
-  assert.equal(fromJson[1].host, '100.115.4.16')
+  assert.equal(fromJson[1].host, '192.0.2.42')
   assert.equal(fromJson[1].paused, true)
 
   const textPayload = [
-    '"bot:降噪App" (claude)  id address: bot:id-jz',
-    '  For: "AI 信息聚合 App"',
+    '"bot:示例音频助手" (claude)  id address: bot:id-audio',
+    '  For: "整理音频样本"',
     '  Chats: 8 (Home plus 7 others)',
     '',
-    '"bot:内容Bot-Mini" (claude, paused)  id address: bot:id-mini',
-    '  On: "100.115.4.16"; send with --on 100.115.4.16 --to "bot:内容Bot-Mini"',
-    '  For: "内容策略"'
+    '"bot:示例写作助手" (claude, paused)  id address: bot:id-writing',
+    '  On: "192.0.2.42"; send with --on 192.0.2.42 --to "bot:示例写作助手"',
+    '  For: "编写示例文案"'
   ].join('\n')
 
   const fromText = parseBotListText(textPayload)
   assert.equal(fromText.length, 2)
-  assert.equal(fromText[0].id, 'id-jz')
+  assert.equal(fromText[0].id, 'id-audio')
   assert.equal(fromText[0].chatsCount, 8)
   assert.equal(fromText[1].paused, true)
-  assert.equal(fromText[1].host, '100.115.4.16')
+  assert.equal(fromText[1].host, '192.0.2.42')
 })
 
 test('infers bot status from worktrees and live agent signals', () => {
   const bot = {
     id: 'b1',
-    name: '降噪App',
+    name: '示例音频助手',
     agent: 'claude',
     paused: false,
     specialty: '',
@@ -78,7 +429,7 @@ test('infers bot status from worktrees and live agent signals', () => {
   const wtWorking = [
     {
       worktreeId: 'folder:1',
-      bot: '降噪App',
+      bot: '示例音频助手',
       hostId: 'local',
       unread: true,
       lastActivityAt: 1000,
@@ -95,7 +446,7 @@ test('infers bot status from worktrees and live agent signals', () => {
   assert.equal(res2.status, 'waiting')
 
   // paused bots always remain paused
-  const pausedRes = inferBotStatus({ ...bot, paused: true }, wtWorking, [{ title: '降噪App', state: 'blocked' }])
+  const pausedRes = inferBotStatus({ ...bot, paused: true }, wtWorking, [{ title: '示例音频助手', state: 'blocked' }])
   assert.equal(pausedRes.status, 'paused')
 })
 
@@ -103,7 +454,7 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
   const rawBots = [
     {
       id: 'id-design',
-      name: 'VibeDNA产品设计师',
+      name: '示例项目团队设计师',
       agent: 'antigravity',
       paused: false,
       specialty: '产品规划与设计',
@@ -114,7 +465,7 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
     },
     {
       id: 'id-dev',
-      name: 'VibeDNA开发',
+      name: '示例项目团队开发者',
       agent: 'claude',
       paused: false,
       specialty: '开发',
@@ -125,12 +476,12 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
     },
     {
       id: 'id-solo',
-      name: '咔哒兽',
+      name: '示例学习助手',
       agent: 'claude',
       paused: false,
-      specialty: '英语学习 App',
-      host: '100.115.4.16',
-      hostLabel: '100.115.4.16',
+      specialty: '外语练习',
+      host: '192.0.2.42',
+      hostLabel: '192.0.2.42',
       chatsCount: 1,
       hasHomeChat: true
     }
@@ -139,13 +490,13 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
   const dbGroups = parseDbBotGroups(
     [
       {
-        id: '9f54385a-af1c-4de2-9e77-1c058885e8c6',
+        id: 'demo-group-1',
         record: JSON.stringify({
-          id: '9f54385a-af1c-4de2-9e77-1c058885e8c6',
-          name: 'VibeDNA群组',
+          id: 'demo-group-1',
+          name: '示例项目组',
           hostId: 'local',
-          folder: 'group-vibedna',
-          folderWorkspaceId: '542c5900-d412-4510-bf69-0e695224d626',
+          folder: 'group-demo',
+          folderWorkspaceId: 'demo-group-workspace',
           members: [
             { botId: 'id-design', sessionId: 'bot-group-member-1' },
             { botId: 'id-dev', sessionId: 'bot-group-member-2' }
@@ -156,11 +507,11 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
     ],
     [
       {
-        group_id: '9f54385a-af1c-4de2-9e77-1c058885e8c6',
+        group_id: 'demo-group-1',
         latest: JSON.stringify({
-          authorName: 'VibeDNA开发',
-          text: '1.0.14 已经发布了',
-          at: 1796985302385
+          authorName: '示例项目团队开发者',
+          text: '示例任务已完成',
+          at: 1700000000000
         })
       }
     ]
@@ -179,7 +530,7 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
     localMetaByName: new Map(),
     avatarAssets: new Map([['mascot:H2', 'data:image/webp;base64,UklGRg==']]),
     worktrees: [],
-    liveSignals: [{ title: 'VibeDNA开发', state: 'waiting' }],
+    liveSignals: [{ title: '示例项目团队开发者', state: 'waiting' }],
     dbGroups,
     customGroups,
     now: 12345
@@ -193,11 +544,11 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
   assert.equal(snapshot.groups[0].bots[0].avatarKey, 'mascot:H2')
   assert.equal(snapshot.groups[0].bots[0].avatarColor, '#c9b8e8')
   assert.equal(snapshot.avatarAssets['mascot:H2'], 'data:image/webp;base64,UklGRg==')
-  assert.equal(snapshot.groups[1].id, 'db:9f54385a-af1c-4de2-9e77-1c058885e8c6')
+  assert.equal(snapshot.groups[1].id, 'db:demo-group-1')
   assert.equal(snapshot.groups[1].canOpenGroupChat, true)
-  assert.equal(snapshot.groups[1].folderWorkspaceId, '542c5900-d412-4510-bf69-0e695224d626')
-  assert.equal(snapshot.groups[1].latestAuthor, 'VibeDNA开发')
-  assert.equal(snapshot.groups[1].latestPreview, '1.0.14 已经发布了')
+  assert.equal(snapshot.groups[1].folderWorkspaceId, 'demo-group-workspace')
+  assert.equal(snapshot.groups[1].latestAuthor, '示例项目团队开发者')
+  assert.equal(snapshot.groups[1].latestPreview, '示例任务已完成')
   assert.equal(snapshot.groups[1].memberSessions?.length, 2)
   assert.deepEqual(snapshot.groups[1].botIds, ['id-dev'])
   assert.equal(snapshot.groups[1].bots[0].avatarKey, 'custom:id-dev')
@@ -217,12 +568,12 @@ test('parses bot chats with home chat sorted first, filters group proxy sessions
       result: {
         chats: [
           {
-            id: 'bot-group-member-cd567c25-34ff-4080-abf1-94218d248b24',
-            title: 'VibeDNA团队',
+            id: 'bot-group-member-demo-session-1',
+            title: '示例项目团队',
             home: false,
             closed: false,
             lastActivityAt: 999,
-            lastAsked: 'You are responding in the shared group "VibeDNA团队" as "VibeDNA产品设计师".'
+            lastAsked: 'You are responding in the shared group "示例项目团队" as "示例项目团队设计师".'
           },
           { id: 'c2', title: '旧会话', home: false, closed: false, lastActivityAt: 100 },
           { id: 'c3', title: '新会话', home: false, closed: false, lastActivityAt: 500 },
@@ -251,7 +602,7 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
     enablePolling: false,
     now: () => 1700000000000,
     readLocalBotMeta: async () => ({
-      byId: new Map([['bot-a', { id: 'bot-a', name: '降噪App', avatar: 'mascot:P3' }]]),
+      byId: new Map([['bot-a', { id: 'bot-a', name: '示例音频助手', avatar: 'mascot:P3' }]]),
       byName: new Map()
     }),
     readMascotAssets: async () => new Map([['mascot:P3', 'data:image/webp;base64,UklGRg==']]),
@@ -259,15 +610,15 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
       {
         id: 'db:group-1',
         rawId: 'group-1',
-        name: 'VibeDNA团队',
+        name: '示例项目团队',
         icon: '👥',
         host: 'local',
-        folder: 'group-vibedna',
-        folderWorkspaceId: '542c5900-d412-4510-bf69-0e695224d626',
+        folder: 'group-demo',
+        folderWorkspaceId: 'demo-group-workspace',
         memberKeys: ['bot-a'],
         memberSessions: [{ botId: 'bot-a', sessionId: 'bot-group-member-a1' }],
-        latestPreview: '最新版本已就绪',
-        latestAuthor: '降噪App',
+        latestPreview: '示例数据已就绪',
+        latestAuthor: '示例音频助手',
         lastActivityAt: 1700000000000
       }
     ],
@@ -280,32 +631,35 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
             bots: [
               {
                 id: 'bot-a',
-                name: '降噪App',
+                name: '示例音频助手',
                 agent: 'claude',
                 paused: false,
-                specialty: '信息聚合',
+                specialty: '音频样本',
                 chats: { count: 2, home: true }
               },
               {
                 id: 'bot-b',
-                name: '黄叔精读',
+                name: '示例阅读助手',
                 agent: 'claude',
                 paused: false,
-                specialty: '精读流水线',
-                server: { name: '100.115.4.16', on: '100.115.4.16' }
+                specialty: '整理示例文章',
+                server: { name: '192.0.2.42', on: '192.0.2.42' }
               }
             ]
           }
         })
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
+        if (args.includes('--environment')) {
+          return JSON.stringify({ ok: true, result: { worktrees: [pairedHome] } })
+        }
         return JSON.stringify({
           ok: true,
           result: {
             worktrees: [
               {
-                worktreeId: 'folder:jz',
-                bot: '降噪App',
+                worktreeId: 'folder:audio-demo',
+                bot: '示例音频助手',
                 hostId: 'local',
                 agents: [{ state: 'working' }]
               }
@@ -314,7 +668,7 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
         })
       }
       if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
-        return JSON.stringify({ ok: true })
+        return JSON.stringify({ ok: true, result: { focused: true } })
       }
       if (args[0] === 'bot' && args[1] === 'chats') {
         return JSON.stringify({
@@ -360,23 +714,23 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
   const openedGroup = await worker.request('bots.openGroupChat', {
     targetType: 'group',
     groupId: 'db:group-1',
-    groupName: 'VibeDNA团队'
+    groupName: '示例项目团队'
   })
   assert.equal(openedGroup.ok, true)
   assert.equal(openedGroup.targetType, 'group')
-  assert.equal(openedGroup.workspaceId, 'folder:542c5900-d412-4510-bf69-0e695224d626')
+  assert.equal(openedGroup.workspaceId, 'folder:demo-group-workspace')
   assert.equal(cliCalls.length, callsBeforeGroup)
   const openWorkspaceCalls = host.callsOf('workspace.open')
   assert.equal(openWorkspaceCalls.length, 1)
-  assert.deepEqual(openWorkspaceCalls[0], { workspaceId: 'folder:542c5900-d412-4510-bf69-0e695224d626' })
+  assert.deepEqual(openWorkspaceCalls[0], { workspaceId: 'folder:demo-group-workspace' })
 
   // Save custom group
   const saved = await worker.request('bots.saveCustomGroups', {
-    groups: [{ id: 'group-1', name: '核心产品群组', icon: '⚡', botIds: ['bot-a'] }]
+    groups: [{ id: 'group-1', name: '示例自定义组', icon: '⚡', botIds: ['bot-a'] }]
   })
   assert.equal(saved.ok, true)
   assert.equal(saved.snapshot.groups.length, 1)
-  assert.equal(saved.snapshot.groups[0].name, '核心产品群组')
+  assert.equal(saved.snapshot.groups[0].name, '示例自定义组')
   assert.equal(saved.snapshot.groups[0].canOpenGroupChat, false)
   assert.equal(saved.snapshot.soloBots.length, 1)
   assert.ok(worker.posts.some((p) => p.event === 'bots.updated'))
@@ -385,38 +739,37 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
   const customGroupRes = await worker.request('bots.openGroupChat', {
     targetType: 'group',
     groupId: 'group-1',
-    groupName: '核心产品群组'
+    groupName: '示例自定义组'
   })
   assert.equal(customGroupRes.ok, false)
   assert.equal(customGroupRes.code, 'custom_group_not_chat')
   assert.equal(host.callsOf('workspace.open').length, 1)
 
-  // List chats & open remote home chat with explicit targetType
-  const listed = await worker.request('bots.listChats', { botName: '黄叔精读', host: '100.115.4.16' })
+  // Listing chats and opening a paired Bot's folder are distinct operations.
+  const listed = await worker.request('bots.listChats', { botName: '示例阅读助手', host: '192.0.2.42' })
   assert.equal(listed.ok, true)
   assert.equal(listed.chats.length, 1)
 
-  const opened = await worker.request('bots.openChat', {
-    targetType: 'bot',
-    botName: '黄叔精读',
-    host: '100.115.4.16'
-  })
+  assert.equal(snap.soloBots[0].folderWorkspaceId, 'paired-home')
+  const beforeClick = cliCalls.length
+  const opened = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
   assert.equal(opened.ok, true)
   assert.equal(opened.targetType, 'bot')
-  assert.equal(opened.chatId, 'chat-home-1')
-  assert.ok(
-    cliCalls.some(
-      (c) => c.includes('open') && c.includes('chat-home-1') && c.includes('--environment') && c.includes('100.115.4.16')
-    )
-  )
+  assert.equal(opened.chatId, undefined)
+  assert.equal(opened.workspaceId, 'folder:paired-home')
+  assert.deepEqual(host.callsOf('workspace.open').at(-1), { workspaceId: 'folder:paired-home' })
+  assert.deepEqual(cliCalls.slice(beforeClick), [
+    ['bot', 'list', '--json'],
+    ['worktree', 'ps', '--json', '--environment', pairedHost]
+  ])
 
   // Trigger refresh command and agent status event
   const cmdMsg = await worker.command('bot-command-center.refresh')
   assert.equal(typeof cmdMsg, 'string')
   await worker.emit('agent.status.changed', {
-    workspaceId: 'folder:jz',
+    workspaceId: 'folder:audio-demo',
     paneKey: 'pane-1',
-    title: '降噪App',
+    title: '示例音频助手',
     state: 'blocked',
     receivedAt: 1700000001000
   })
@@ -437,17 +790,17 @@ test('enforces strict targetType isolation and blocks group-member proxy session
     readMascotAssets: async () => new Map(),
     readDbBotGroups: async () => [
       {
-        id: 'db:9f54385a-af1c-4de2-9e77-1c058885e8c6',
-        rawId: '9f54385a-af1c-4de2-9e77-1c058885e8c6',
-        name: 'VibeDNA团队',
+        id: 'db:demo-group-1',
+        rawId: 'demo-group-1',
+        name: '示例项目团队',
         icon: '👥',
         host: 'local',
-        folder: 'group-vibedna',
-        folderWorkspaceId: '542c5900-d412-4510-bf69-0e695224d626',
+        folder: 'group-demo',
+        folderWorkspaceId: 'demo-group-workspace',
         memberKeys: ['bot-designer'],
-        memberSessions: [{ botId: 'bot-designer', sessionId: 'bot-group-member-cd567c25' }],
-        latestPreview: '发版完成',
-        latestAuthor: 'VibeDNA开发',
+        memberSessions: [{ botId: 'bot-designer', sessionId: 'bot-group-member-demo-designer' }],
+        latestPreview: '示例任务已完成',
+        latestAuthor: '示例项目团队开发者',
         lastActivityAt: 1700000000000
       },
       {
@@ -455,7 +808,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
         rawId: 'remote-unsynced',
         name: '未同步远端群组',
         icon: '🌐',
-        host: '100.115.4.16',
+        host: '192.0.2.42',
         folder: null,
         folderWorkspaceId: null,
         memberKeys: ['bot-proxy-only'],
@@ -474,7 +827,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
             bots: [
               {
                 id: 'bot-designer',
-                name: 'VibeDNA产品设计师',
+                name: '示例项目团队设计师',
                 agent: 'antigravity',
                 paused: false,
                 specialty: '产品设计',
@@ -496,7 +849,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
         return JSON.stringify({ ok: true, result: { worktrees: [] } })
       }
       if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
-        return JSON.stringify({ ok: true })
+        return JSON.stringify({ ok: true, result: { focused: true } })
       }
       if (args[0] === 'bot' && args[1] === 'chats') {
         const botName = args[args.indexOf('--bot') + 1]
@@ -507,7 +860,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
               chats: [
                 {
                   id: 'bot-group-member-only-1',
-                  title: 'VibeDNA团队',
+                  title: '示例项目团队',
                   home: false,
                   closed: false,
                   lastActivityAt: 1000
@@ -521,14 +874,14 @@ test('enforces strict targetType isolation and blocks group-member proxy session
           result: {
             chats: [
               {
-                id: 'bot-group-member-cd567c25',
-                title: 'VibeDNA团队',
+                id: 'bot-group-member-demo-designer',
+                title: '示例项目团队',
                 home: false,
                 closed: false,
                 lastActivityAt: 2000
               },
               {
-                id: 'c3561c41-home',
+                id: 'designer-home',
                 title: 'Home',
                 home: true,
                 closed: false,
@@ -574,19 +927,19 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   )
 
   const snap = await worker.request('bots.snapshot', { force: true })
-  assert.equal(snap.groups.find((g) => g.id === 'db:9f54385a-af1c-4de2-9e77-1c058885e8c6')?.canOpenGroupChat, true)
+  assert.equal(snap.groups.find((g) => g.id === 'db:demo-group-1')?.canOpenGroupChat, true)
   assert.equal(snap.groups.find((g) => g.id === 'db:remote-unsynced')?.canOpenGroupChat, false)
   cliCalls.length = 0
 
   // 1a. Group route opens real shared workspace via workspace.open and never invokes bot chats open CLI
   const groupRes = await worker.request('bots.openGroupChat', {
     targetType: 'group',
-    groupId: 'db:9f54385a-af1c-4de2-9e77-1c058885e8c6',
-    groupName: 'VibeDNA团队',
-    folderWorkspaceId: '542c5900-d412-4510-bf69-0e695224d626'
+    groupId: 'db:demo-group-1',
+    groupName: '示例项目团队',
+    folderWorkspaceId: 'demo-group-workspace'
   })
   assert.equal(groupRes.ok, true)
-  assert.equal(groupRes.workspaceId, 'folder:542c5900-d412-4510-bf69-0e695224d626')
+  assert.equal(groupRes.workspaceId, 'folder:demo-group-workspace')
   assert.equal(cliCalls.length, 0)
   assert.equal(host.callsOf('workspace.open').length, 1)
 
@@ -606,8 +959,8 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   failWorkspaceOpen = true
   const failedWsRes = await worker.request('bots.openGroupChat', {
     targetType: 'group',
-    groupId: 'db:9f54385a-af1c-4de2-9e77-1c058885e8c6',
-    groupName: 'VibeDNA团队'
+    groupId: 'db:demo-group-1',
+    groupName: '示例项目团队'
   })
   failWorkspaceOpen = false
   assert.equal(failedWsRes.ok, false)
@@ -618,14 +971,14 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   // 2. Group route rejects non-group targetType and proxy session IDs
   const wrongGroupTarget = await worker.request('bots.openGroupChat', {
     targetType: 'bot' as unknown as 'group',
-    groupId: 'db:9f54385a-af1c-4de2-9e77-1c058885e8c6'
+    groupId: 'db:demo-group-1'
   })
   assert.equal(wrongGroupTarget.ok, false)
   assert.equal(wrongGroupTarget.code, 'invalid_target_type')
 
   const proxyAsGroup = await worker.request('bots.openGroupChat', {
     targetType: 'group',
-    groupId: 'bot-group-member-cd567c25'
+    groupId: 'bot-group-member-demo-designer'
   })
   assert.equal(proxyAsGroup.ok, false)
   assert.equal(proxyAsGroup.code, 'group_proxy_session_blocked')
@@ -634,15 +987,15 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   // 3. Single-bot / chat route rejects targetType='group' and proxy session IDs
   const groupInChatRoute = await worker.request('bots.openChat', {
     targetType: 'group' as unknown as 'bot',
-    botName: 'VibeDNA产品设计师'
+    botName: '示例项目团队设计师'
   })
   assert.equal(groupInChatRoute.ok, false)
   assert.equal(groupInChatRoute.code, 'invalid_target_type')
 
   const proxyInChatRoute = await worker.request('bots.openChat', {
     targetType: 'chat',
-    botName: 'VibeDNA产品设计师',
-    chatId: 'bot-group-member-cd567c25'
+    botName: '示例项目团队设计师',
+    chatId: 'bot-group-member-demo-designer'
   })
   assert.equal(proxyInChatRoute.ok, false)
   assert.equal(proxyInChatRoute.code, 'group_proxy_session_blocked')
@@ -660,12 +1013,12 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   // 5. Real single-bot open skips proxy sessions and opens Home Chat
   const realHome = await worker.request('bots.openChat', {
     targetType: 'bot',
-    botName: 'VibeDNA产品设计师'
+    botName: '示例项目团队设计师'
   })
   assert.equal(realHome.ok, true)
   assert.equal(realHome.targetType, 'bot')
-  assert.equal(realHome.chatId, 'c3561c41-home')
-  assert.ok(cliCalls.some((c) => c.includes('open') && c.includes('c3561c41-home')))
+  assert.equal(realHome.chatId, 'designer-home')
+  assert.ok(cliCalls.some((c) => c.includes('open') && c.includes('designer-home')))
   assert.equal(cliCalls.some((c) => c.includes('bot-group-member-')), false)
 
   await worker.deactivate()
