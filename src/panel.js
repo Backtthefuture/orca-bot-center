@@ -91,7 +91,9 @@ function render() {
   elManagerBtn?.classList.toggle('active', state.managerOpen)
 
   if (elStatusPills) {
-    elStatusPills.innerHTML = renderStatusPillsHtml(state.snapshot?.counts, state.statusFilter)
+    const unavailable = state.snapshot?.rosterError ||
+      (state.snapshot?.counts?.all === 0 && state.snapshot?.unreachableHosts?.length)
+    elStatusPills.innerHTML = renderStatusPillsHtml(unavailable ? null : state.snapshot?.counts, state.statusFilter)
   }
 
   if (elHostSelect) {
@@ -142,10 +144,10 @@ async function fetchSnapshot(force = false) {
       state.draftGroups = (snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
     }
     render()
-  } catch (err) {
+  } catch {
     state.loading = false
     render()
-    showToast(`刷新失败：${err?.message || String(err)}`, true)
+    if (state.snapshot) showToast('读取 Bot 列表失败，请稍后刷新。', true)
   } finally {
     elRefreshBtn?.classList.remove('spinning')
   }
@@ -219,10 +221,10 @@ async function toggleBotChats(bot) {
     } else {
       state.expandedChatsError = res?.message || '拉取会话失败'
     }
-  } catch (err) {
+  } catch {
     if (state.expandedChatsBot !== bot) return
     state.expandedChatsLoading = false
-    state.expandedChatsError = err?.message || String(err)
+    state.expandedChatsError = '读取会话列表失败，请稍后刷新。'
   }
   render()
 }

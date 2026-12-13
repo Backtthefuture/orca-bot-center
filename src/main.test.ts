@@ -54,6 +54,122 @@ async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli']) {
   })
 }
 
+test('reports missing CLI, read error and confirmed empty roster separately, then recovers on refresh', async () => {
+  const marker = '/private/example/secret'
+  let fault: string | number | null = 'ENOENT'
+  let bots: { name: string; id: string }[] = []
+  let lists = 0
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[1] === 'list') lists++
+    if (fault != null) throw Object.assign(new Error(marker), { code: fault, stderr: marker })
+    return cliJson(args[1] === 'list' ? { bots } : { worktrees: [] })
+  })
+  const read = () => worker.request('bots.snapshot', { force: true })
+  const status = () => worker.host.callsOf('statusBar.update').at(-1) as { text: string; tone: string; tooltip: string }
+  const missing = await read()
+  assert.equal(lists, 1)
+  assert.equal(missing.rosterError?.code, 'cli_unavailable')
+  assert.equal(status().tone, 'warning')
+  assert.ok(status().text.includes('CLI'))
+  assert.equal(JSON.stringify(missing).includes(marker), false)
+  assert.equal(await worker.command('bot-command-center.refresh'), missing.rosterError?.message)
+  assert.equal(worker.posts.at(-1)?.event, 'bots.updated')
+  for (fault of ['ETIMEDOUT', 1]) {
+    const failed = await read()
+    assert.equal(failed.rosterError?.code, 'read_failed')
+    assert.ok(failed.rosterError?.message.includes('刷新'))
+    assert.ok(status().text.includes('失败'))
+    assert.equal(status().tooltip, failed.rosterError?.message)
+    assert.equal(JSON.stringify(failed).includes(marker), false)
+  }
+  fault = null
+  const empty = await read()
+  assert.equal(empty.rosterError, undefined)
+  assert.deepEqual(empty.warnings, [])
+  assert.equal(status().text, '0 个 Bot')
+  bots = [{ name: '示例', id: 'example' }]
+  const recovered = await read()
+  assert.equal(recovered.counts.all, 1)
+  assert.equal(recovered.rosterError, undefined)
+  assert.equal(status().text, '1 个 Bot')
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+
+test('rejects unrecognized legacy output, but accepts a real text roster, explicit empty list and offline peer', async () => {
+  let output = 'unexpected output'
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[0] === 'worktree') return cliJson({ worktrees: [] })
+    return args.includes('--json') ? 'unsupported flag' : output
+  })
+  const read = () => worker.request('bots.snapshot', { force: true })
+  assert.equal((await read()).rosterError?.code, 'read_failed')
+  output = '"bot:示例" (claude)  id address: bot:example'
+  assert.equal((await read()).counts.all, 1)
+  output = 'No bots.'
+  const empty = await read()
+  assert.equal(empty.counts.all, 0)
+  assert.equal(empty.rosterError, undefined)
+  output += '\n\n"test-node": not reachable now, so its bots aren\'t listed.'
+  const offline = await read()
+  assert.equal(offline.rosterError, undefined)
+  assert.deepEqual(offline.unreachableHosts, ['test-node'])
+  assert.ok(String(await worker.command('bot-command-center.refresh')).includes('离线'))
+  await worker.deactivate()
+})
+
+test('does not downgrade a failed or malformed structured roster to a zero count', async () => {
+  let json = ''
+  let textReads = 0
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[0] === 'worktree') return cliJson({ worktrees: [] })
+    if (args.includes('--json')) return json
+    textReads++
+    return 'No bots.'
+  })
+  for (json of ['{"ok":false}', '{}', cliJson({ bots: [null, {}] })]) {
+    const snapshot = await worker.request('bots.snapshot', { force: true })
+    assert.equal(snapshot.rosterError?.code, 'read_failed')
+  }
+  assert.equal(textReads, 0)
+  json = cliJson({ bots: [], unreachable: [pairedHost] })
+  const snapshot = await worker.request('bots.snapshot', { force: true })
+  assert.equal(snapshot.rosterError, undefined)
+  assert.ok(snapshot.hosts[0].unreachable)
+  assert.equal((worker.host.callsOf('statusBar.update').at(-1) as { text: string }).text, '有节点离线')
+  await worker.deactivate()
+})
+
+test('retains visible Bots when status or one peer fails and never replays a failed focus', async () => {
+  const local = { id: 'local-id', name: '示例本地' }
+  const marker = '/private/example/failed'
+  const opens: string[][] = []
+  let code: string | number = 'ETIMEDOUT'
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[1] === 'list') return cliJson({ bots: [local, pairedBot], unreachable: [pairedHost] })
+    if (args[1] === 'ps') throw new Error(marker)
+    if (args[2] !== 'open') return cliJson({ chats: [{ id: 'home', home: true }] })
+    opens.push(args)
+    throw Object.assign(new Error(marker), { code })
+  })
+  const snapshot = await worker.request('bots.snapshot', { force: true })
+  assert.equal(snapshot.rosterError, undefined)
+  assert.equal(snapshot.counts.all, 2)
+  assert.equal(snapshot.soloBots.find(b => b.host === 'local')?.hostUnreachable, false)
+  assert.equal(snapshot.soloBots.find(b => b.host === pairedHost)?.hostUnreachable, true)
+  assert.equal(JSON.stringify(snapshot.warnings).includes(marker), false)
+  for (code of ['ETIMEDOUT', 1]) {
+    const before = opens.length
+    const res = await worker.request('bots.openChat', { targetType: 'bot', botId: local.id, botName: local.name })
+    assert.equal(res.code, 'open_failed')
+    assert.equal(res.message?.includes(marker), false)
+    assert.equal(opens.length, before + 1)
+    assert.deepEqual(opens.at(-1), ['bot', 'chats', 'open', 'home', '--bot', local.name, '--focus', '--json'])
+  }
+  assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  await worker.deactivate()
+})
+
 test('requires a unique, addressable botHome on the exact node, never a child or group folder', () => {
   const identity = { id: pairedBot.id, name: pairedBot.name, host: pairedHost }
   const otherHost = { ...pairedHome, environment: { name: 'other' }, worktreeId: 'folder:other' }

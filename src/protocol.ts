@@ -100,6 +100,8 @@ export interface BotsSnapshot {
   unreachableHosts?: string[]
   counts: StatusCounts
   updatedAt: number
+  /** Only a failed roster read. An empty list and an offline peer are valid results. */
+  rosterError?: { code: 'cli_unavailable' | 'read_failed'; message: string }
   warnings: string[]
 }
 

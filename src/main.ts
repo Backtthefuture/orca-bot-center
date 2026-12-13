@@ -8,6 +8,7 @@ import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
+import { isCliUnavailable, resolveOrcaCli } from './cli'
 import './protocol'
 import type {
   BotChatItem,
@@ -31,7 +32,7 @@ import {
   normalizeFolderWorkspaceSelector,
   parseBotChatsJson,
   parseBotRosterJson,
-  parseBotListText,
+  parseBotRosterText,
   parseDbBotGroups,
   parseMascotId,
   parseWorktreePageJson,
@@ -54,6 +55,8 @@ const CLI_TIMEOUT_MS = 8000
 const REMOTE_TIMEOUT_MS = 2000
 const MAX_CUSTOM_AVATAR_BYTES = 128 * 1024
 const MAX_PANEL_POST_BYTES = 220 * 1024
+const CLI_UNAVAILABLE = '未找到可用的 Orca CLI，请确认 Orca 安装完整后刷新。'
+const READ_FAILED = '读取 Bot 列表失败，请稍后刷新。若问题持续，请重启 Orca。'
 
 export type MascotAssetMap = Map<string, string>
 
@@ -68,7 +71,9 @@ export interface WorkerDeps {
 }
 
 async function defaultRunOrcaCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
-  const { stdout } = await execFileAsync(process.env.ORCA_CLI_COMMAND || 'orca', args, {
+  // Resolve before spawning. Never replay a command (especially chats open) on another CLI.
+  const executable = await resolveOrcaCli()
+  const { stdout } = await execFileAsync(executable, args, {
     timeout: timeoutMs,
     maxBuffer: 4 * 1024 * 1024,
     env: process.env
@@ -351,22 +356,25 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let disposed = false
 
-  async function fetchRawBots(warnings: string[]) {
+  async function fetchRawBots() {
+    let jsonOut
     try {
-      const jsonOut = await deps.runOrcaCli(['bot', 'list', '--json'])
+      jsonOut = await deps.runOrcaCli(['bot', 'list', '--json'])
+    } catch (err) {
+      const failure = err as { killed?: boolean; code?: string; stdout?: string }
+      if (isCliUnavailable(err) || failure?.killed || failure?.code === 'ETIMEDOUT' || failure?.stdout) throw err
+    }
+    if (jsonOut) {
       const roster = parseBotRosterJson(jsonOut)
       if (roster) return roster
-    } catch (err) {
-      warnings.push(`读取 Bot 列表 JSON 失败，已尝试文本解析：${err instanceof Error ? err.message : String(err)}`)
+      // A JSON error or invalid structured roster must not turn into an empty text result.
+      if (jsonOut.trimStart().startsWith('{')) throw new Error(READ_FAILED)
     }
 
-    try {
-      const textOut = await deps.runOrcaCli(['bot', 'list'])
-      return { bots: parseBotListText(textOut), unreachableHosts: [] as string[] }
-    } catch (err) {
-      warnings.push(`无法执行 orca bot list：${err instanceof Error ? err.message : String(err)}`)
-      return { bots: [], unreachableHosts: [] as string[] }
-    }
+    // Legacy, read-only fallback. Require a recognizable roster or an explicit empty result.
+    const roster = parseBotRosterText(await deps.runOrcaCli(['bot', 'list']))
+    if (!roster) throw new Error(READ_FAILED)
+    return roster
   }
 
   // Bound the entire lookup (including a possible larger second page), even if
@@ -395,7 +403,17 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   }
 
   async function fetchBotsAndRemoteWorktrees(warnings: string[]) {
-    const { bots, unreachableHosts } = await fetchRawBots(warnings)
+    let roster
+    try {
+      roster = await fetchRawBots()
+    } catch (err) {
+      const rosterError: BotsSnapshot['rosterError'] = isCliUnavailable(err)
+        ? { code: 'cli_unavailable', message: CLI_UNAVAILABLE }
+        : { code: 'read_failed', message: READ_FAILED }
+      warnings.push(rosterError.message)
+      return { rawBots: [], remoteWorktrees: [], unreachableHosts: [], rosterError }
+    }
+    const { bots, unreachableHosts } = roster
     const offline = new Set(unreachableHosts)
     const hosts = new Set<string>()
     for (const bot of bots) {
@@ -420,8 +438,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     try {
       const jsonOut = await deps.runOrcaCli(['worktree', 'ps', '--json'])
       return parseWorktreePsJson(jsonOut, 'local')
-    } catch (err) {
-      warnings.push(`无法读取实时工作区状态：${err instanceof Error ? err.message : String(err)}`)
+    } catch {
+      warnings.push('无法读取实时工作区状态，请稍后刷新。')
       return []
     }
   }
@@ -440,8 +458,19 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
   }
 
+  function readWarning(snapshot: BotsSnapshot) {
+    if (snapshot.rosterError) {
+      const text = snapshot.rosterError.code === 'cli_unavailable' ? '未找到 Orca CLI' : 'Bot 读取失败'
+      return { text, tooltip: snapshot.rosterError.message, tone: 'warning' as const }
+    }
+    if (snapshot.counts.all === 0 && snapshot.unreachableHosts?.length) {
+      return { text: '有节点离线', tooltip: '有节点离线或不可达，请检查连接后刷新。', tone: 'warning' as const }
+    }
+    return null
+  }
+
   async function syncStatusBar(snapshot: BotsSnapshot): Promise<void> {
-    const summary = formatStatusBarSummary(snapshot.counts)
+    const summary = readWarning(snapshot) ?? formatStatusBarSummary(snapshot.counts)
     try {
       await orca.host.call('statusBar.update', {
         id: STATUS_BAR_ID,
@@ -498,6 +527,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
         now: deps.now()
       })
 
+      if (roster.rosterError) snapshot.rosterError = roster.rosterError
       cachedSnapshot = snapshot
       await syncStatusBar(snapshot)
       return snapshot
@@ -550,14 +580,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       const chats: BotChatItem[] = parseBotChatsJson(out)
       return { ok: true, chats }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
       return {
         ok: false,
         chats: [],
-        message:
-          input.host && input.host !== 'local'
-            ? `无法读取远端节点 ${input.host} 上「${botName}」的会话列表：${msg}`
-            : `无法读取「${botName}」的会话列表：${msg}`
+        message: isCliUnavailable(err) ? CLI_UNAVAILABLE : '读取会话列表失败，请检查节点连接后刷新。'
       }
     }
   }
@@ -746,15 +772,12 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
         ...(host ? { message: `已在远端节点 ${host} 的 Orca 窗口聚焦指定会话。` } : {})
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
       return {
         ok: false,
         targetType,
         chatId: targetChatId,
         code: 'open_failed',
-        message: host
-          ? `无法在远端节点 ${host} 打开「${botName}」的会话（请确认节点已连接且会话未关闭）：${msg}`
-          : `无法打开「${botName}」的会话：${msg}`
+        message: isCliUnavailable(err) ? CLI_UNAVAILABLE : '无法打开会话，请确认节点已连接且会话未关闭。'
       }
     }
   }
@@ -907,6 +930,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   disposables.push(
     orca.commands.register('bot-command-center.refresh', async () => {
       const snapshot = await refreshAndBroadcast(true)
+      const warning = readWarning(snapshot)
+      if (warning) return warning.tooltip
       return `已刷新 Bot 指挥台：共 ${snapshot.counts.all} 个 Bot（${snapshot.counts.waiting} 等你处理，${snapshot.counts.working} 工作中）`
     })
   )

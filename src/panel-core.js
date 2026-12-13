@@ -255,9 +255,18 @@ export function renderSectionsHtml(sections, state) {
     return '<div class="empty-state">正在加载 Bot 列表…</div>'
   }
   if (!sections.length) {
+    if (!state.snapshot || state.snapshot.rosterError) {
+      const message = state.snapshot?.rosterError?.message || '读取 Bot 列表失败，请稍后刷新。'
+      return `<div class="empty-state">${escapeHtml(message)}</div>`
+    }
     const host = state.snapshot?.hosts?.find((h) => h.id === state.hostFilter)
     if (host?.unreachable) {
       return `<div class="empty-state">节点 ${escapeHtml(host.label)} 离线或不可达，请检查连接后刷新。</div>`
+    }
+    if (state.snapshot.counts?.all === 0) {
+      return state.snapshot.unreachableHosts?.length
+        ? '<div class="empty-state">有节点离线或不可达，请检查连接后刷新。</div>'
+        : '<div class="empty-state">暂无 Bot。请在 Orca 中创建 Bot 后刷新。</div>'
     }
     return '<div class="empty-state">没有匹配的 Bot</div>'
   }
@@ -371,7 +380,7 @@ export function renderSectionsHtml(sections, state) {
 }
 
 export function renderStatusPillsHtml(counts, activeStatus) {
-  const c = counts || { all: 0, waiting: 0, working: 0, idle: 0, paused: 0 }
+  const c = counts || { all: '—', waiting: '—', working: '—', idle: '—', paused: '—' }
   const defs = [
     { key: 'all', label: `全部 ${c.all}`, dot: '' },
     { key: 'waiting', label: `等你 ${c.waiting}`, dot: 'waiting' },

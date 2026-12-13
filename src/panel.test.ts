@@ -119,6 +119,24 @@ const SAMPLE_SNAPSHOT = {
   warnings: []
 }
 
+test('distinguishes missing CLI, read error, empty list, offline nodes and active filters without showing raw warnings', () => {
+  const state = { ...createInitialPanelState(), loading: false }
+  const empty = { counts: { all: 0 }, warnings: ['/private/example/hidden'] }
+  assert.ok(renderSectionsHtml([], { ...state, snapshot: empty }).includes('暂无 Bot'))
+  for (const message of ['未找到可用的 Orca CLI，请刷新。', '读取 Bot 列表失败，请刷新。']) {
+    const html = renderSectionsHtml([], { ...state, snapshot: { ...empty, rosterError: { message } } })
+    assert.ok(html.includes(message))
+    assert.equal(html.includes('hidden'), false)
+    assert.equal(html.includes('没有匹配'), false)
+  }
+  const offline = { ...empty, unreachableHosts: ['test-node'] }
+  assert.ok(renderSectionsHtml([], { ...state, snapshot: offline }).includes('离线或不可达'))
+  const filtered = { ...state, snapshot: SAMPLE_SNAPSHOT, search: 'no results' }
+  assert.ok(renderSectionsHtml(getVisibleSections(SAMPLE_SNAPSHOT, filtered), filtered).includes('没有匹配的 Bot'))
+  assert.ok(renderStatusPillsHtml(null, 'all').includes('全部 —'))
+  assert.ok(renderStatusPillsHtml(empty.counts, 'all').includes('全部 0'))
+})
+
 test('filters by status, host, and search across bot name, group name, and specialty', () => {
   const state = { ...createInitialPanelState('grid'), loading: false, snapshot: SAMPLE_SNAPSHOT }
 

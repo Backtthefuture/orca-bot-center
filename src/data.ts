@@ -227,6 +227,7 @@ export function parseBotRosterJson(rawJson: string, scopedHost?: string): { bots
       hasHomeChat
     })
   }
+  if (!scopedHost && result.bots.length && !entries.length) return null
   return { bots: entries, unreachableHosts: parseUnreachableHosts(result.unreachable) }
 }
 
@@ -359,6 +360,14 @@ export function parseBotListText(text: string): RawBotEntry[] {
     })
   }
   return entries
+}
+
+export function parseBotRosterText(text: string) {
+  const bots = parseBotListText(text)
+  // Arbitrary CLI output (including an error on stdout) is not a confirmed empty list.
+  if (!bots.length && !/^No bots(?: on this computer)?\.(?:\r?\n|$)/.test(text.trim())) return null
+  const offline = text.matchAll(/^"([^"\r\n]+)": not reachable now, so its bots aren't listed\.\r?$/gm)
+  return { bots, unreachableHosts: parseUnreachableHosts(Array.from(offline, (m) => m[1])) }
 }
 
 export function parseWorktreePageJson(rawJson: string, sourceHost?: string) {
