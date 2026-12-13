@@ -706,7 +706,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       try {
         roster = host && targetType === 'bot'
           ? await readRemoteClickRoster(host)
-          : parseBotRosterJson(await deps.runOrcaCli(['bot', 'list', '--json'], REMOTE_TIMEOUT_MS))
+          : parseBotRosterJson(await deps.runOrcaCli(['bot', 'list', '--json'], host ? REMOTE_TIMEOUT_MS : CLI_TIMEOUT_MS))
       } catch {
         roster = null
       }

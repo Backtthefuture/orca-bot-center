@@ -170,6 +170,68 @@ test('retains visible Bots when status or one peer fails and never replays a fai
   await worker.deactivate()
 })
 
+for (const targetType of ['bot', 'chat'] as const) {
+  test(`revalidates a local ${targetType} after 4263 ms but blocks timeout and identity mismatch`, async () => {
+    const local = { id: 'local-id', name: '示例本地' }
+    const chatId = targetType === 'bot' ? 'home' : 'history'
+    const input = {
+      targetType, host: 'local', botId: local.id, botName: local.name,
+      ...(targetType === 'chat' ? { chatId } : {})
+    }
+    let elapsedMs = 4263
+    let rosterId = local.id
+    const limits: (number | undefined)[] = []
+    const calls: string[][] = []
+    const worker = await mountRoutingWorker(async (args, limit) => {
+      calls.push(args)
+      if (args[1] === 'list') {
+        limits.push(limit)
+        // Model the CLI deadline without sleeping or invoking a real command.
+        if (limit !== undefined && elapsedMs > limit) throw Object.assign(new Error('timeout'), { killed: true })
+        return cliJson({ bots: [{ ...local, id: rosterId }] })
+      }
+      if (args[2] === 'open') return cliJson({ focused: true, chatId: args[3] })
+      return cliJson({ chats: [{ id: 'home', home: true }, { id: 'history' }] })
+    })
+    const result = await worker.request('bots.openChat', input)
+    assert.deepEqual(result, { ok: true, targetType, chatId })
+    assert.deepEqual(calls, [
+      ['bot', 'list', '--json'],
+      ['bot', 'chats', '--bot', local.name, '--json'],
+      ['bot', 'chats', 'open', chatId, '--bot', local.name, '--focus', '--json']
+    ])
+
+    calls.length = 0
+    elapsedMs = 8001
+    const timeout = await worker.request('bots.openChat', input)
+    assert.equal(timeout.ok, false)
+    assert.equal(timeout.code, 'open_failed')
+    elapsedMs = 4263
+    rosterId = 'replacement'
+    const mismatch = await worker.request('bots.openChat', input)
+    assert.equal(mismatch.ok, false)
+    assert.equal(mismatch.code, 'missing_bot')
+    assert.deepEqual(limits, [8000, 8000, 8000])
+    assert.deepEqual(calls, [['bot', 'list', '--json'], ['bot', 'list', '--json']])
+    assert.equal(worker.host.callsOf('workspace.open').length, 0)
+    await worker.deactivate()
+  })
+}
+
+test('keeps the 2 second roster deadline for remote history and never falls back on timeout', async () => {
+  const calls: { args: string[]; limit?: number }[] = []
+  const worker = await mountRoutingWorker(async (args, limit) => {
+    calls.push({ args, limit })
+    throw Object.assign(new Error('timeout'), { killed: true })
+  })
+  const result = await worker.request('bots.openChat', { ...pairedInput, targetType: 'chat', chatId: 'history' })
+  assert.equal(result.ok, false)
+  assert.equal(result.code, 'open_failed')
+  assert.deepEqual(calls, [{ args: ['bot', 'list', '--json'], limit: 2000 }])
+  assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  await worker.deactivate()
+})
+
 test('requires a unique, addressable botHome on the exact node, never a child or group folder', () => {
   const identity = { id: pairedBot.id, name: pairedBot.name, host: pairedHost }
   const otherHost = { ...pairedHome, environment: { name: 'other' }, worktreeId: 'folder:other' }
@@ -1110,6 +1172,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
 
   const proxyInChatRoute = await worker.request('bots.openChat', {
     targetType: 'chat',
+    botId: 'bot-designer',
     botName: '示例项目团队设计师',
     chatId: 'bot-group-member-demo-designer'
   })
@@ -1120,6 +1183,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   // 4. Bot with only a group proxy session refuses to open it as a single-bot chat
   const proxyOnlyBot = await worker.request('bots.openChat', {
     targetType: 'bot',
+    botId: 'bot-proxy-only',
     botName: '仅代理会话Bot'
   })
   assert.equal(proxyOnlyBot.ok, false)
