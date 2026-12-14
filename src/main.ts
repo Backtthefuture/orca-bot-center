@@ -8,24 +8,29 @@ import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
+import { resolveFloatAppPath, startLocalBridge, type LocalBridgeHandle } from './bridge'
 import { isCliUnavailable, resolveOrcaCli } from './cli'
 import './protocol'
 import type {
   BotChatItem,
   BotGroup,
+  BotItem,
   BotsSnapshot,
   CustomGroupConfig,
   ListChatsInput,
   ListChatsOutput,
   OpenChatInput,
   OpenChatOutput,
+  OpenFloatWindowOutput,
   OpenGroupChatInput,
   OpenGroupChatOutput
 } from './protocol'
 import {
   buildBotsSnapshot,
+  countStatuses,
   findBotHomeFolderWorkspaceId,
   formatStatusBarSummary,
+  inferBotStatus,
   isBotGroupProxyChat,
   isGroupMemberProxySessionId,
   normalizeCustomGroups,
@@ -36,7 +41,7 @@ import {
   parseDbBotGroups,
   parseMascotId,
   parseWorktreePageJson,
-  parseWorktreePsJson,
+  sortBots,
   type DbBotGroupRow,
   type DbBotGroupSidebarRow,
   type LiveAgentSignal,
@@ -51,6 +56,7 @@ const execFileAsync = promisify(execFile)
 const STORAGE_CUSTOM_GROUPS = 'customGroups'
 const STATUS_BAR_ID = 'bot-status-summary'
 const DEFAULT_REFRESH_SEC = 30
+const SNAPSHOT_REUSE_MS = 10_000
 const CLI_TIMEOUT_MS = 8000
 const REMOTE_TIMEOUT_MS = 2000
 const MAX_CUSTOM_AVATAR_BYTES = 128 * 1024
@@ -62,11 +68,15 @@ export type MascotAssetMap = Map<string, string>
 
 export interface WorkerDeps {
   runOrcaCli: (args: string[], timeoutMs?: number) => Promise<string>
+  readLocalIdentities: () => Promise<Array<{ id: string; name: string }>>
   readLocalBotMeta: () => Promise<{ byId: Map<string, LocalBotMeta>; byName: Map<string, LocalBotMeta> }>
   readMascotAssets: (mascotIds: readonly string[]) => Promise<MascotAssetMap>
   readDbBotGroups: () => Promise<ParsedDbGroup[]>
+  launchFloatApp?: (args: string[]) => Promise<OpenFloatWindowOutput>
   now: () => number
   enablePolling?: boolean
+  enableLocalBridge?: boolean
+  bridgeDiscoveryFile?: string
   remoteTimeoutMs?: number
 }
 
@@ -130,6 +140,24 @@ async function findCustomBotAvatarDataUrl(botDir: string, avatarSpec?: string): 
     if (url) return url
   }
   return null
+}
+
+// Click validation reads only bot.json. Directory names are slugs, and old
+// directories can have the same display name as an active Bot.
+export async function readLocalIdentities(botsDir = join(homedir(), '.orca', 'bots')) {
+  const entries = await readdir(botsDir, { withFileTypes: true })
+  const identities: Array<{ id: string; name: string }> = []
+  await Promise.all(entries.filter((entry) => entry.isDirectory()).map(async (entry) => {
+    try {
+      const bot = JSON.parse(await readFile(join(botsDir, entry.name, 'bot.json'), 'utf8'))
+      if (typeof bot?.id === 'string' && bot.id.trim() && typeof bot.name === 'string' && bot.name.trim()) {
+        identities.push({ id: bot.id.trim(), name: bot.name.trim() })
+      }
+    } catch {
+      // An unreadable or deleted identity can never authorize a jump.
+    }
+  }))
+  return identities
 }
 
 async function defaultReadLocalBotMeta(): Promise<{
@@ -329,29 +357,60 @@ async function defaultReadDbBotGroups(): Promise<ParsedDbGroup[]> {
   return merged
 }
 
+async function defaultLaunchFloatApp(args: string[]): Promise<OpenFloatWindowOutput> {
+  if (process.platform !== 'darwin') {
+    return { ok: false, message: '独立小窗目前仅支持 macOS。' }
+  }
+  const appPath = await resolveFloatAppPath()
+  if (!appPath) {
+    return { ok: false, message: '未找到「Bot指挥台小窗.app」。请在源码仓库根目录运行 ./float/build.sh，若插件单独安装，请将小窗移至「应用程序」。' }
+  }
+  try {
+    // Launch Services reuses the running instance even while SSE is reconnecting.
+    await execFileAsync('/usr/bin/open', ['-a', appPath, '--args', ...args], { timeout: 5000 })
+    return { ok: true, via: 'open', appPath }
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
+    return { ok: false, appPath, message: `无法打开小窗：${reason}` }
+  }
+}
+
 const DEFAULT_DEPS: WorkerDeps = {
   runOrcaCli: defaultRunOrcaCli,
+  readLocalIdentities,
   readLocalBotMeta: defaultReadLocalBotMeta,
   readMascotAssets: defaultReadMascotAssets,
   readDbBotGroups: defaultReadDbBotGroups,
+  launchFloatApp: defaultLaunchFloatApp,
   now: () => Date.now(),
-  enablePolling: true
+  enablePolling: true,
+  enableLocalBridge: true
 }
 
-let activeCleanup: (() => void) | null = null
+let activeCleanup: (() => Promise<void> | void) | null = null
 
 export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<WorkerDeps>): void {
   if (activeCleanup) {
-    activeCleanup()
+    void activeCleanup()
     activeCleanup = null
   }
 
-  const deps: WorkerDeps = { ...DEFAULT_DEPS, ...overrides }
+  const enablePolling = overrides?.enablePolling ?? DEFAULT_DEPS.enablePolling
+  const enableLocalBridge = overrides?.enableLocalBridge ?? (overrides?.enablePolling === false ? false : DEFAULT_DEPS.enableLocalBridge)
+  const deps: WorkerDeps = { ...DEFAULT_DEPS, ...overrides, enablePolling, enableLocalBridge }
   const disposables: Disposable[] = []
   const liveSignals = new Map<string, LiveAgentSignal>()
 
   let cachedSnapshot: BotsSnapshot | null = null
   let inFlightSnapshot: Promise<BotsSnapshot> | null = null
+  let activeWorkspaceId: string | null = null
+  const remoteChecks = new Map<string, Promise<RemoteCheck>>()
+  const pendingChecks = new Map<string, ReturnType<typeof setTimeout>>()
+  let localBridge: LocalBridgeHandle | null = null
+  let bridgeStartPromise: Promise<void> | null = null
+  let floatLaunch: Promise<OpenFloatWindowOutput> | null = null
+  let lastWorktrees: WorktreeRecord[] = []
+  let activityTimer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
   let disposed = false
@@ -436,8 +495,13 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
 
   async function fetchWorktrees(warnings: string[]): Promise<WorktreeRecord[]> {
     try {
-      const jsonOut = await deps.runOrcaCli(['worktree', 'ps', '--json'])
-      return parseWorktreePsJson(jsonOut, 'local')
+      const args = ['worktree', 'ps', '--json']
+      let page = parseWorktreePageJson(await deps.runOrcaCli(args), 'local')
+      if (page?.truncated && page.totalCount > page.worktrees.length) {
+        page = parseWorktreePageJson(await deps.runOrcaCli([...args, '--limit', String(page.totalCount)]), 'local')
+      }
+      if (!page || page.truncated) throw new Error('不完整的工作区列表')
+      return page.worktrees
     } catch {
       warnings.push('无法读取实时工作区状态，请稍后刷新。')
       return []
@@ -485,7 +549,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   }
 
   async function computeSnapshot(force = false): Promise<BotsSnapshot> {
-    if (!force && cachedSnapshot && deps.now() - cachedSnapshot.updatedAt < 1200) {
+    if (!force && cachedSnapshot && deps.now() - cachedSnapshot.updatedAt < SNAPSHOT_REUSE_MS) {
       return cachedSnapshot
     }
     if (inFlightSnapshot) return inFlightSnapshot
@@ -513,12 +577,13 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       }
       const avatarAssets = await deps.readMascotAssets(mascotIds)
 
+      lastWorktrees = [...worktrees, ...remoteWorktrees]
       const snapshot = buildBotsSnapshot({
         rawBots,
         localMetaById: localMeta.byId,
         localMetaByName: localMeta.byName,
         avatarAssets,
-        worktrees: [...worktrees, ...remoteWorktrees],
+        worktrees: lastWorktrees,
         unreachableHosts,
         liveSignals: combinedSignals,
         dbGroups,
@@ -528,6 +593,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       })
 
       if (roster.rosterError) snapshot.rosterError = roster.rosterError
+      if (activeWorkspaceId) snapshot.activeWorkspaceId = activeWorkspaceId
       cachedSnapshot = snapshot
       await syncStatusBar(snapshot)
       return snapshot
@@ -540,15 +606,23 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
   }
 
-  async function refreshAndBroadcast(force = true): Promise<BotsSnapshot> {
-    const snapshot = await computeSnapshot(force)
+  function broadcastSnapshot(snapshot: BotsSnapshot): void {
     if (!disposed) {
       let postPayload: BotsSnapshot = snapshot
       if (Buffer.byteLength(JSON.stringify(snapshot), 'utf8') > MAX_PANEL_POST_BYTES) {
         postPayload = { ...snapshot, avatarAssets: {} }
       }
       orca.panels.post('bots.updated', postPayload)
+      localBridge?.broadcast('snapshot', {
+        snapshot,
+        activeWorkspaceId
+      })
     }
+  }
+
+  async function refreshAndBroadcast(force = true): Promise<BotsSnapshot> {
+    const snapshot = await computeSnapshot(force)
+    broadcastSnapshot(snapshot)
     return snapshot
   }
 
@@ -562,6 +636,42 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     if (typeof debounceTimer.unref === 'function') {
       debounceTimer.unref()
     }
+  }
+
+  // Agent events can accompany a workspace switch. Only revisit activity for
+  // Bot-related signals, coalescing bursts without touching the global roster,
+  // groups, asset files or the full-snapshot TTL.
+  function scheduleActivityRefresh(signal: LiveAgentSignal): void {
+    if (disposed || activityTimer || !cachedSnapshot) return
+    const relevant = lastWorktrees.some((w) => w.bot && w.worktreeId === signal.workspaceId) ||
+      snapshotBots(cachedSnapshot).some((b) => signal.title?.includes(b.name))
+    if (!relevant) return
+    activityTimer = setTimeout(async () => {
+      activityTimer = null
+      const snapshot = cachedSnapshot
+      if (disposed || !snapshot || inFlightSnapshot) return
+      const [local, agents] = await Promise.all([fetchWorktrees([]), fetchHostAgents()])
+      if (disposed || cachedSnapshot !== snapshot || inFlightSnapshot) return
+      if (local.length) lastWorktrees = [...local, ...lastWorktrees.filter((w) => w.sourceHost !== 'local')]
+      const signals = [...agents, ...liveSignals.values()]
+      const bots = snapshotBots(snapshot)
+      let changed = false
+      for (const bot of bots) {
+        const next = inferBotStatus(bot, lastWorktrees, signals)
+        if (next.status !== bot.status || next.unread !== bot.unread ||
+          next.activeSessionTitle !== (bot.activeSessionTitle ?? null) || next.lastActivityAt !== bot.lastActivityAt) {
+          Object.assign(bot, next)
+          changed = true
+        }
+      }
+      if (!changed) return
+      snapshot.counts = countStatuses(bots)
+      sortBots(snapshot.soloBots)
+      for (const group of snapshot.groups) group.counts = countStatuses(sortBots(group.bots))
+      broadcastSnapshot(snapshot)
+      await syncStatusBar(snapshot)
+    }, 1000)
+    activityTimer.unref?.()
   }
 
   async function listBotChats(input: ListChatsInput): Promise<ListChatsOutput> {
@@ -595,69 +705,151 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
   }
 
-  async function readRemoteClickRoster(host: string) {
-    // Give the normal aggregate a short head start. If another peer stalls,
-    // spend only the remainder of the original budget on the selected node.
-    const budget = deps.remoteTimeoutMs ?? REMOTE_TIMEOUT_MS
-    const firstMs = Math.ceil(budget / 3)
-    async function read(limit: number, scopedHost?: string) {
-      const args = ['bot', 'list', '--json']
-      if (scopedHost) args.push('--environment', scopedHost)
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const timeout = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('读取 Bot 名单超时')), limit)
-      })
-      try {
-        const raw = await Promise.race([deps.runOrcaCli(args, limit), timeout])
-        const roster = parseBotRosterJson(raw, scopedHost)
-        // Only broken JSON can be a partial read. A complete denial is final.
-        if (!roster) JSON.parse(raw)
-        return roster
-      } finally {
-        clearTimeout(timer)
-      }
-    }
-    try {
-      return await read(firstMs)
-    } catch (err) {
-      const failure = err as { code?: string | number; killed?: boolean; stdout?: string }
-      if (!(err instanceof Error) || budget <= firstMs || failure.stdout) throw err
-      const transient = failure.killed || failure.code == null ||
-        ['ETIMEDOUT', 'ECONNRESET', 'EAGAIN', 'EPIPE', 'runtime_unavailable'].includes(String(failure.code))
-      if (!transient) throw err
-      return read(budget - firstMs, host)
+  function snapshotBots(snapshot: BotsSnapshot | null): BotItem[] {
+    return snapshot ? [...snapshot.soloBots, ...snapshot.groups.flatMap((g) => g.bots)] : []
+  }
+
+  function missingIdentity(host: string, name: string, targetType: 'bot' | 'chat'): OpenChatOutput {
+    return {
+      ok: false, targetType, code: 'missing_bot',
+      message: `无法在${host === 'local' ? '本机' : `节点 ${host}`}唯一确认「${name}」的身份，请刷新 Bot 列表后重试。`
     }
   }
 
-  async function openRemoteBot(bot: RawBotEntry, hint?: string): Promise<OpenChatOutput> {
-    const rows = await fetchRemoteWorktrees(bot.host)
-    if (!rows) return unreachable(bot.host, 'bot')
-    const workspaceId = normalizeFolderWorkspaceSelector(findBotHomeFolderWorkspaceId(bot, rows))
+  function staleWorkspace(targetType: 'bot' | 'chat'): OpenChatOutput {
+    return {
+      ok: false, targetType, code: 'workspace_mismatch',
+      message: '节点或工作区 ID 与当前 Bot 记录不符，请刷新后重试。'
+    }
+  }
+
+  async function readRemoteClickRoster(host: string) {
+    const limit = deps.remoteTimeoutMs ?? REMOTE_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), limit)
+    })
+    try {
+      const args = ['bot', 'list', '--json', '--environment', host]
+      const raw = await Promise.race([deps.runOrcaCli(args, limit), timeout])
+      return raw ? parseBotRosterJson(raw, host) : null
+    } catch {
+      return null
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  type RemoteCheck = { roster: ReturnType<typeof parseBotRosterJson>; rows: WorktreeRecord[] | null }
+
+  // Share overlapping checks on a node. Neither command probes other peers.
+  function checkRemoteHost(host: string): Promise<RemoteCheck> {
+    const existing = remoteChecks.get(host)
+    if (existing) return existing
+    const request = Promise.all([readRemoteClickRoster(host), fetchRemoteWorktrees(host)])
+      .then(([roster, rows]) => ({ roster, rows }))
+      .finally(() => remoteChecks.delete(host))
+    remoteChecks.set(host, request)
+    return request
+  }
+
+  function verifyRemoteIdentity(
+    roster: RemoteCheck['roster'], host: string, name: string, id: string | undefined, targetType: 'bot' | 'chat'
+  ): { bot: RawBotEntry } | { error: OpenChatOutput } {
+    if (!roster) {
+      return { error: { ok: false, targetType, code: 'open_failed', message: `无法核实节点 ${host} 的 Bot 列表，请检查连接后刷新。` } }
+    }
+    if (roster.unreachableHosts.includes(host)) return { error: unreachable(host, targetType) }
+    const matches = roster.bots.filter((b) => b.host === host && b.name === name)
+    if (matches.length !== 1 || (id !== undefined && matches[0].id !== id)) {
+      return { error: missingIdentity(host, name, targetType) }
+    }
+    return { bot: matches[0] }
+  }
+
+  function remoteHome(bot: RawBotEntry, rows: WorktreeRecord[]): string | null {
+    // A scoped page cannot establish uniqueness across other synced nodes.
+    const otherNodes = lastWorktrees.filter((w) => w.sourceHost !== bot.host)
+    const home = findBotHomeFolderWorkspaceId(bot, [...otherNodes, ...rows])
+    return home && !conflictsWithOtherWorkspace(`folder:${home}`, bot.host, bot.id) ? home : null
+  }
+
+  function reconcileRemoteHomes(snapshot: BotsSnapshot | null, host: string, { roster, rows }: RemoteCheck): void {
+    if (disposed || !snapshot || cachedSnapshot !== snapshot) return
+    const offline = !!roster?.unreachableHosts.includes(host) || rows === null
+    let changed = false
+    for (const bot of snapshotBots(snapshot)) {
+      if (bot.host !== host) continue
+      const current = verifyRemoteIdentity(roster, host, bot.name, bot.id, 'bot')
+      const home = !offline && rows && 'bot' in current ? remoteHome(current.bot, rows) : null
+      if (bot.folderWorkspaceId !== home || !!bot.hostUnreachable !== offline) {
+        bot.folderWorkspaceId = home
+        bot.hostUnreachable = offline
+        changed = true
+      }
+    }
+    if (offline) {
+      const node = snapshot.hosts.find((node) => node.id === host)
+      if (node) node.unreachable = true
+      if (!snapshot.unreachableHosts?.includes(host)) (snapshot.unreachableHosts ??= []).push(host)
+    }
+    if (changed) broadcastSnapshot(snapshot)
+  }
+
+  function queueRemoteCheck(snapshot: BotsSnapshot, host: string): void {
+    if (disposed || pendingChecks.has(host)) return
+    // Run after the HTTP/RPC response. Never open another workspace from a
+    // late verification, and never overwrite a newer full snapshot.
+    const timer = setTimeout(async () => {
+      pendingChecks.delete(host)
+      if (disposed || cachedSnapshot !== snapshot) return
+      reconcileRemoteHomes(snapshot, host, await checkRemoteHost(host))
+    }, 100)
+    timer.unref?.()
+    pendingChecks.set(host, timer)
+  }
+
+  async function openWorkspace(workspaceId: string): Promise<boolean> {
+    try {
+      return (await orca.host.call('workspace.open', { workspaceId }))?.opened === true
+    } catch {
+      return false
+    }
+  }
+
+  async function openVerifiedRemote(
+    host: string, name: string, id: string | undefined, hint: string | null, failedWorkspaceId: string | null
+  ): Promise<OpenChatOutput> {
+    const snapshot = cachedSnapshot
+    const check = await checkRemoteHost(host)
+    reconcileRemoteHomes(snapshot, host, check)
+    const { roster, rows } = check
+    const identity = verifyRemoteIdentity(roster, host, name, id, 'bot')
+    if ('error' in identity) return identity.error
+    if (!rows) return unreachable(host, 'bot')
+    const workspaceId = normalizeFolderWorkspaceSelector(remoteHome(identity.bot, rows))
     if (!workspaceId) {
       return {
         ok: false, targetType: 'bot', code: 'missing_workspace_id',
-        message: `远端节点 ${bot.host} 上的「${bot.name}」缺少可确认的主工作区 ID，请确认已同步后刷新。`
+        message: `远端节点 ${host} 上的「${name}」缺少可确认的主工作区 ID，请确认已同步后刷新。`
       }
     }
-    // Never use an ID supplied by the panel as the destination. A stale card
-    // also must not silently follow a replacement workspace with the same name.
-    if (hint !== undefined && normalizeFolderWorkspaceSelector(hint) !== workspaceId) {
-      return {
-        ok: false, targetType: 'bot', code: 'workspace_mismatch',
-        message: `「${bot.name}」的工作区 ID 与节点 ${bot.host} 当前记录不符，请刷新后重试。`
-      }
-    }
-    try {
-      const result = await orca.host.call('workspace.open', { workspaceId })
-      if (result?.opened !== true) throw new Error('桌面端未确认打开工作区')
-      return { ok: true, targetType: 'bot', workspaceId }
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+    if (hint && hint !== workspaceId) return staleWorkspace('bot')
+    // A failed desktop call may already have taken effect. Only issue a
+    // second call if the node proved a different Home for this same UUID.
+    if (workspaceId === failedWorkspaceId || !await openWorkspace(workspaceId)) {
       return {
         ok: false, targetType: 'bot', workspaceId, code: 'workspace_open_failed',
-        message: `无法打开节点 ${bot.host} 上「${bot.name}」的工作区，请确认已同步到本机桌面端。${reason}`
+        message: `无法打开节点 ${host} 上「${name}」的工作区，请确认已同步到本机桌面端。`
       }
     }
+    return { ok: true, targetType: 'bot', workspaceId }
+  }
+
+  function conflictsWithOtherWorkspace(workspaceId: string, host: string, id: string): boolean {
+    return !!cachedSnapshot?.groups.some((g) => normalizeFolderWorkspaceSelector(g.folderWorkspaceId) === workspaceId) ||
+      snapshotBots(cachedSnapshot).some((bot) => (bot.host !== host || bot.id !== id) &&
+        normalizeFolderWorkspaceSelector(bot.folderWorkspaceId) === workspaceId)
   }
 
   async function openBotChat(input: OpenChatInput): Promise<OpenChatOutput> {
@@ -695,41 +887,55 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       return { ok: false, targetType, code: 'invalid_target_type', message: '打开指定会话时请使用 chat 目标。' }
     }
     const hostName = input.host === undefined ? 'local' : typeof input.host === 'string' ? input.host.trim() : ''
-    if (!hostName || (hostName === 'local' && input.folderWorkspaceId !== undefined)) {
-      return { ok: false, targetType, code: 'workspace_mismatch', message: '节点与工作区信息不符，请刷新后重试。' }
-    }
+    if (!hostName || hostName.startsWith('-')) return staleWorkspace(targetType)
     const host = hostName === 'local' ? undefined : hostName
-    if (host || input.botId !== undefined) {
-      // ps has a Bot name but no UUID in current Orca. Bind the name to a
-      // unique live roster entry on this node before resolving its botHome.
-      let roster
-      try {
-        roster = host && targetType === 'bot'
-          ? await readRemoteClickRoster(host)
-          : parseBotRosterJson(await deps.runOrcaCli(['bot', 'list', '--json'], host ? REMOTE_TIMEOUT_MS : CLI_TIMEOUT_MS))
-      } catch {
-        roster = null
+    const snapshot = cachedSnapshot
+    const matches = snapshotBots(snapshot).filter((b) => b.host === hostName && b.name === botName)
+    const bot = matches[0]
+    if (host && (snapshot?.unreachableHosts?.includes(host) || bot?.hostUnreachable ||
+      snapshot?.hosts.some((node) => node.id === host && node.unreachable))) {
+      return unreachable(host, targetType)
+    }
+    if ((input.botId !== undefined && (typeof input.botId !== 'string' || !input.botId.trim())) ||
+      matches.length > 1 || (bot && input.botId !== undefined && bot.id !== input.botId) ||
+      (snapshot && !snapshot.rosterError && !bot)) {
+      return missingIdentity(hostName, botName, targetType)
+    }
+    let id = bot?.id ?? input.botId
+    const home = normalizeFolderWorkspaceSelector(bot?.folderWorkspaceId)
+    const hint = normalizeFolderWorkspaceSelector(input.folderWorkspaceId)
+    if (input.folderWorkspaceId !== undefined && (!hint || (home && hint !== home) ||
+      ((!host || targetType === 'chat') && !home))) return staleWorkspace(targetType)
+    if (bot && home && conflictsWithOtherWorkspace(home, hostName, bot.id)) return staleWorkspace(targetType)
+
+    if (!host) {
+      const identities = await deps.readLocalIdentities().catch(() => [])
+      const local = identities.filter((entry) => id ? entry.id === id : entry.name === botName)
+      if (local.length !== 1 || local[0].name !== botName) {
+        return missingIdentity(hostName, botName, targetType)
       }
-      if (!roster) {
-        return { ok: false, targetType, code: 'open_failed', message: `无法核实节点 ${host ?? '本机'} 的 Bot 列表，请检查连接后刷新。` }
+      if (targetType === 'bot' && home && await openWorkspace(home)) {
+        return { ok: true, targetType, workspaceId: home }
       }
-      const matches = roster.bots.filter((b) => b.host === hostName && b.name === botName)
-      const bot = matches[0]
-      if (host && (roster.unreachableHosts.includes(host) || (bot && roster.unreachableHosts.includes(bot.hostLabel)))) {
-        return unreachable(host, targetType)
+      id = local[0].id
+    } else if (targetType === 'bot') {
+      if (snapshot && home && await openWorkspace(home)) {
+        queueRemoteCheck(snapshot, host)
+        return { ok: true, targetType, workspaceId: home }
       }
-      if (matches.length !== 1 || (input.botId !== undefined && bot.id !== input.botId)) {
-        return {
-          ok: false, targetType, code: 'missing_bot',
-          message: `无法在${host ? `节点 ${host}` : '本机'}唯一确认「${botName}」的身份，请刷新 Bot 列表后重试。`
-        }
-      }
-      if (host && targetType === 'bot') return openRemoteBot(bot, input.folderWorkspaceId)
+      return openVerifiedRemote(host, botName, id, hint, home)
+    } else {
+      const identity = verifyRemoteIdentity(await readRemoteClickRoster(host), host, botName, id, targetType)
+      if ('error' in identity) return identity.error
+      id = identity.bot.id
     }
 
     // workspace.open selects a folder, not a chat tab. For a history item
     // require that exact live, non-proxy chat and a positive focus receipt.
-    const listed = await listBotChats({ botName, host })
+    // Pin both CLI operations to the verified UUID, including when old
+    // bot.json directories on disk still have this same display name.
+    const selector = id || botName
+    const listed = await listBotChats({ botName: selector, host })
     if (!listed.ok) {
       return { ok: false, targetType, code: 'open_failed', message: listed.message ?? `无法定位「${botName}」的会话。` }
     }
@@ -747,7 +953,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
 
     const targetChatId = target.id
-    const openArgs = ['bot', 'chats', 'open', targetChatId, '--bot', botName, '--focus', '--json']
+    const openArgs = ['bot', 'chats', 'open', targetChatId, '--bot', selector, '--focus', '--json']
     if (host) {
       openArgs.push('--environment', host)
     }
@@ -798,7 +1004,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       return { ok: false, targetType: 'group', code: 'missing_group_id', message: '缺少群组 ID。' }
     }
 
-    if (isGroupMemberProxySessionId(rawGroupId)) {
+    if (isGroupMemberProxySessionId(rawGroupId.replace(/^db:/, ''))) {
       return {
         ok: false,
         targetType: 'group',
@@ -809,19 +1015,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
 
     const snapshot = cachedSnapshot ?? (await computeSnapshot(false))
-    const matchedGroup: BotGroup | undefined = snapshot.groups.find(
-      (g) => g.id === rawGroupId || g.groupId === rawGroupId || `db:${g.groupId ?? ''}` === rawGroupId
-    )
-    const groupName = (typeof input.groupName === 'string' && input.groupName.trim()) || matchedGroup?.name || rawGroupId
-    const folderWorkspaceId =
-      (typeof input.folderWorkspaceId === 'string' && input.folderWorkspaceId.trim()) ||
-      matchedGroup?.folderWorkspaceId ||
-      undefined
-    const workspaceSelector = folderWorkspaceId
-      ? folderWorkspaceId.startsWith('folder:')
-        ? folderWorkspaceId
-        : `folder:${folderWorkspaceId}`
-      : undefined
+    const groups = snapshot.groups.filter((g) => g.id === rawGroupId || g.groupId === rawGroupId)
+    const matchedGroup: BotGroup | undefined = groups.length === 1 ? groups[0] : undefined
+    const groupName = matchedGroup?.name || rawGroupId
+    const workspaceSelector = normalizeFolderWorkspaceSelector(matchedGroup?.folderWorkspaceId)
 
     if (matchedGroup && matchedGroup.source === 'custom') {
       return {
@@ -834,7 +1031,11 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
 
     const resolvedGroupId = matchedGroup?.groupId ?? rawGroupId
-    if (!workspaceSelector) {
+    if (!workspaceSelector || matchedGroup?.source !== 'db' ||
+      (input.host !== undefined && input.host !== (matchedGroup.host || 'local')) ||
+      (input.folderWorkspaceId !== undefined && normalizeFolderWorkspaceSelector(input.folderWorkspaceId) !== workspaceSelector) ||
+      snapshotBots(snapshot).some((b) => normalizeFolderWorkspaceSelector(b.folderWorkspaceId) === workspaceSelector) ||
+      snapshot.groups.some((g) => g !== matchedGroup && normalizeFolderWorkspaceSelector(g.folderWorkspaceId) === workspaceSelector)) {
       return {
         ok: false,
         targetType: 'group',
@@ -847,7 +1048,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     // Open the real shared Bot Group workspace via the official Host API.
     // Strictly refuse to fall back to any member bot or `bot-group-member-*` proxy session on failure.
     try {
-      await orca.host.call('workspace.open', { workspaceId: workspaceSelector })
+      const result = await orca.host.call('workspace.open', { workspaceId: workspaceSelector })
+      if (result?.opened !== true) throw new Error('桌面端未确认打开群聊工作区')
       return {
         ok: true,
         targetType: 'group',
@@ -885,7 +1087,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
 
     pollTimer = setInterval(() => {
-      void refreshAndBroadcast(true)
+      void refreshAndBroadcast(intervalSec * 1000 < SNAPSHOT_REUSE_MS)
     }, intervalSec * 1000)
     if (typeof pollTimer.unref === 'function') {
       pollTimer.unref()
@@ -926,6 +1128,27 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     })
   )
 
+  disposables.push(
+    orca.panels.handle('bots.floatWindowStatus', async () => ({
+      connected: localBridge?.floatConnected ?? false
+    }))
+  )
+
+  disposables.push(
+    orca.panels.handle('bots.openFloatWindow', async (): Promise<OpenFloatWindowOutput> => {
+      if (!localBridge && bridgeStartPromise) await bridgeStartPromise
+      if (disposed) return { ok: false, message: '插件正在重载，请稍后重试。' }
+      if (localBridge?.broadcast('control', { action: 'expand' })) {
+        return { ok: true, via: 'control' }
+      }
+      if (!floatLaunch) {
+        const launcher = deps.launchFloatApp ?? defaultLaunchFloatApp
+        floatLaunch = launcher(['--mode', 'float']).finally(() => { floatLaunch = null })
+      }
+      return floatLaunch
+    })
+  )
+
   // Register commands
   disposables.push(
     orca.commands.register('bot-command-center.refresh', async () => {
@@ -939,19 +1162,26 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   // Subscribe to Orca events
   disposables.push(
     orca.events.on('agent.status.changed', (payload) => {
-      liveSignals.set(payload.paneKey, {
+      const signal = {
         workspaceId: payload.workspaceId,
         title: payload.title,
         state: payload.state,
         receivedAt: payload.receivedAt
-      })
-      scheduleRefresh()
+      }
+      liveSignals.set(payload.paneKey, signal)
+      scheduleActivityRefresh(signal)
     })
   )
 
   disposables.push(
-    orca.events.on('workspace.changed', () => {
-      scheduleRefresh()
+    orca.events.on('workspace.changed', (payload) => {
+      const next = payload?.context?.workspaceId ?? null
+      if (next === activeWorkspaceId) return
+      activeWorkspaceId = next
+      if (cachedSnapshot) cachedSnapshot.activeWorkspaceId = next
+      // Changing focus does not change the roster. Reconcile unread flags
+      // with the next activity update or scheduled poll.
+      localBridge?.broadcast('workspace', { activeWorkspaceId })
     })
   )
 
@@ -972,8 +1202,41 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     })
   )
 
-  activeCleanup = () => {
+  if (deps.enableLocalBridge) {
+    bridgeStartPromise = startLocalBridge(
+      {
+        getSnapshot: (force) => computeSnapshot(force),
+        openChat: (input) => openBotChat(input),
+        openGroupChat: (input) => openBotGroupChat(input),
+        listChats: (input) => listBotChats(input),
+        getActiveWorkspaceId: () => activeWorkspaceId,
+        onFloatConnectionChange: (connected) => {
+          if (!disposed) orca.panels.post('bots.floatWindowChanged', { connected })
+        },
+        log: (msg) => orca.log(msg)
+      },
+      {
+        discoveryFile: deps.bridgeDiscoveryFile
+      }
+    )
+      .then((handle) => {
+        if (disposed) {
+          void handle.close()
+          return
+        }
+        localBridge = handle
+        orca.log(`local bridge listening on 127.0.0.1:${handle.port}`)
+      })
+      .catch((err) => {
+        orca.log(`local bridge unavailable: ${err instanceof Error ? err.message : String(err)}`)
+      })
+  }
+
+  activeCleanup = async () => {
     disposed = true
+    for (const timer of pendingChecks.values()) clearTimeout(timer)
+    pendingChecks.clear()
+    if (activityTimer) clearTimeout(activityTimer)
     if (debounceTimer) {
       clearTimeout(debounceTimer)
       debounceTimer = null
@@ -989,6 +1252,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
         // Ignore cleanup errors.
       }
     }
+    if (bridgeStartPromise) {
+      await bridgeStartPromise.catch(() => {})
+    }
+    if (localBridge) {
+      const handle = localBridge
+      localBridge = null
+      await handle.close().catch(() => {})
+    }
   }
 
   // Initial background warmup & polling setup
@@ -1002,9 +1273,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   activateWithDeps(orca)
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   if (activeCleanup) {
-    activeCleanup()
+    const cleanup = activeCleanup
     activeCleanup = null
+    await cleanup()
   }
 }

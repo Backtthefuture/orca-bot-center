@@ -54,10 +54,12 @@ export function botOpenError(bot, chatId) {
   if (!bot.host || bot.host === 'local') return '缺少远端节点信息，请刷新 Bot 列表后重试。'
   const node = bot.hostLabel || bot.host
   if (bot.hostUnreachable) return `远端节点 ${node} 离线或不可达，请检查连接后刷新。`
-  if (!chatId && (typeof bot.folderWorkspaceId !== 'string' || !bot.folderWorkspaceId.trim())) {
-    return `节点 ${node} 上的「${bot.name}」缺少主工作区 ID，请确认已同步后刷新。`
-  }
   return ''
+}
+
+function botOpenHint(bot) {
+  return botOpenError(bot) || (bot.isRemote && !bot.folderWorkspaceId
+    ? `节点 ${bot.hostLabel || bot.host} 上的「${bot.name}」缺少主工作区 ID，点击向此节点重新核实。` : '')
 }
 
 export function buildOpenChatPayload(bot, chatId) {
@@ -329,7 +331,7 @@ export function renderSectionsHtml(sections, state) {
       for (const bot of section.bots) {
         const sel = bot.id === state.selectedBotId && bot.host === state.selectedBotHost ? 'selected' : ''
         const paused = bot.status === 'paused' ? 'paused-card' : ''
-        const titleAttr = escapeHtml(botOpenError(bot) || `${bot.name}${bot.specialty ? '：' + bot.specialty : ''}`)
+        const titleAttr = escapeHtml(botOpenHint(bot) || `${bot.name}${bot.specialty ? '：' + bot.specialty : ''}`)
         html += `<div class="bot-card ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" data-bot-host="${escapeHtml(bot.host)}" title="${titleAttr}">`
         if (bot.isRemote) {
           html += `<span class="remote-tag" title="远端节点：${escapeHtml(bot.hostLabel)}">${escapeHtml(shortHostBadge(bot.hostLabel))}</span>`
@@ -355,7 +357,7 @@ export function renderSectionsHtml(sections, state) {
         const paused = bot.status === 'paused' ? 'paused-card' : ''
         const avatarBg = bot.avatarColor || bot.accentColor
         const avatarInner = renderAvatarInnerHtml(bot, state.snapshot, state.avatarCache, false)
-        html += `<div class="bot-row ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" data-bot-host="${escapeHtml(bot.host)}" title="${escapeHtml(botOpenError(bot) || bot.specialty || bot.name)}">`
+        html += `<div class="bot-row ${sel} ${paused}" data-open-bot="${escapeHtml(bot.id)}" data-target-type="bot" data-bot-host="${escapeHtml(bot.host)}" title="${escapeHtml(botOpenHint(bot) || bot.specialty || bot.name)}">`
         html += `<div class="row-avatar" style="background:${escapeHtml(avatarBg)}">${avatarInner}</div>`
         html += `<div class="row-main">`
         html += `<div class="row-top">`

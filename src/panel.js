@@ -23,6 +23,7 @@ const state = createInitialPanelState('grid')
 const elGridBtn = document.getElementById('gridBtn')
 const elListBtn = document.getElementById('listBtn')
 const elRefreshBtn = document.getElementById('refreshBtn')
+const elFloatBtn = document.getElementById('floatBtn')
 const elManagerBtn = document.getElementById('managerBtn')
 const elSearchInput = document.getElementById('searchInput')
 const elHostSelect = document.getElementById('hostSelect')
@@ -283,6 +284,24 @@ elRefreshBtn?.addEventListener('click', () => {
   void fetchSnapshot(true)
 })
 
+function showFloatStatus({ connected }) {
+  if (!elFloatBtn) return
+  elFloatBtn.classList.toggle('active', connected)
+  elFloatBtn.title = connected ? '小窗已打开，点击展开并置前' : '打开并展开小窗'
+}
+
+elFloatBtn?.addEventListener('click', async () => {
+  if (typeof orca === 'undefined' || !orca?.plugin) return
+  try {
+    const res = await orca.plugin.request('bots.openFloatWindow')
+    if (!res?.ok) {
+      showToast(res?.message || '无法打开小窗', true)
+    }
+  } catch (err) {
+    showToast(`打开小窗失败：${err?.message || String(err)}`, true)
+  }
+})
+
 elManagerBtn?.addEventListener('click', openManager)
 elCloseManagerBtn?.addEventListener('click', () => {
   state.managerOpen = false
@@ -454,6 +473,15 @@ async function init() {
 
   // Listen for live worker pushes
   if (orca.plugin && typeof orca.plugin.on === 'function') {
+    let receivedFloatStatus = false
+    orca.plugin.on('bots.floatWindowChanged', (status) => {
+      receivedFloatStatus = true
+      showFloatStatus(status)
+    })
+    void orca.plugin.request('bots.floatWindowStatus').then((status) => {
+      if (!receivedFloatStatus) showFloatStatus(status)
+    }).catch(() => {})
+
     orca.plugin.on('bots.updated', (snapshot) => {
       mergeAvatarAssets(snapshot)
       state.snapshot = snapshot

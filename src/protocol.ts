@@ -39,6 +39,7 @@ export interface BotItem {
   /** Bare ID of the unique botHome folder, never an arbitrary child workspace. */
   folderWorkspaceId?: string | null
   hostUnreachable?: boolean
+  activeSessionTitle?: string | null
 }
 
 export interface BotGroupMemberSession {
@@ -100,6 +101,7 @@ export interface BotsSnapshot {
   unreachableHosts?: string[]
   counts: StatusCounts
   updatedAt: number
+  activeWorkspaceId?: string | null
   /** Only a failed roster read. An empty list and an offline peer are valid results. */
   rosterError?: { code: 'cli_unavailable' | 'read_failed'; message: string }
   warnings: string[]
@@ -111,7 +113,7 @@ export interface OpenChatInput {
   botId?: string
   host?: string
   chatId?: string
-  /** Optional panel hint. The worker verifies it against live CLI data. */
+  /** Optional panel hint. Only a consistency check against the independently verified Home. */
   folderWorkspaceId?: string
 }
 
@@ -179,11 +181,18 @@ export interface SaveCustomGroupsOutput {
   snapshot: BotsSnapshot
 }
 
+export interface OpenFloatWindowOutput {
+  ok: boolean
+  via?: 'control' | 'open'
+  appPath?: string
+  message?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Fetch grouped bots, solo bots, host list, and realtime status counts. */
     'bots.snapshot': { input: { force?: boolean } | undefined; output: BotsSnapshot }
-    /** Open a local Home Chat, a paired Bot workspace, or an exact chatId. */
+    /** Open a verified Bot workspace or focus an exact chatId. */
     'bots.openChat': { input: OpenChatInput; output: OpenChatOutput }
     /** Open an Orca Bot Group chat directly from a group header. */
     'bots.openGroupChat': { input: OpenGroupChatInput; output: OpenGroupChatOutput }
@@ -191,10 +200,15 @@ declare module 'orca' {
     'bots.listChats': { input: ListChatsInput; output: ListChatsOutput }
     /** Save user-defined groups to plugin storage and return updated snapshot. */
     'bots.saveCustomGroups': { input: SaveCustomGroupsInput; output: SaveCustomGroupsOutput }
+    /** Read the companion's connection without opening it. */
+    'bots.floatWindowStatus': { input: undefined; output: { connected: boolean } }
+    /** Show the full window and bring the single companion instance forward. */
+    'bots.openFloatWindow': { input: undefined; output: OpenFloatWindowOutput }
   }
 
   interface PluginPanelEvents {
     /** Broadcast to open panels whenever bot status or grouping changes. */
     'bots.updated': BotsSnapshot
+    'bots.floatWindowChanged': { connected: boolean }
   }
 }

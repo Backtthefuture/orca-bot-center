@@ -1,4 +1,7 @@
 // Automated tests for Bot Command Center worker & data parsing logic.
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
@@ -13,7 +16,7 @@ import {
   parseUnreachableHostsJson,
   type WorktreeRecord
 } from './data'
-import { activateWithDeps, deactivate, type WorkerDeps } from './main'
+import { activateWithDeps, deactivate, readLocalIdentities, type WorkerDeps } from './main'
 
 const pairedHost = '192.0.2.42'
 const pairedBot = { id: 'bot-b', name: '示例阅读助手', server: { name: pairedHost, on: pairedHost } }
@@ -26,6 +29,14 @@ const pairedHome: WorktreeRecord = {
   environment: { id: 'env-1', name: pairedHost },
   address: { environment: 'env-1', worktree: 'folder:paired-home' }
 }
+const nativeBot = { id: pairedBot.id, name: pairedBot.name }
+const localBot = { id: 'local-id', name: '示例本地' }
+const localInput = { targetType: 'bot' as const, host: 'local', botId: localBot.id, botName: localBot.name }
+const localHome = { worktreeId: 'folder:here', bot: localBot.name, hostId: 'local', botHome: true }
+const scopedReads = [
+  ['bot', 'list', '--json', '--environment', pairedHost],
+  ['worktree', 'ps', '--json', '--environment', pairedHost]
+]
 const pairedInput = {
   targetType: 'bot' as const, botId: pairedBot.id, botName: pairedBot.name, host: pairedHost
 }
@@ -34,7 +45,7 @@ function cliJson(result: unknown): string {
   return JSON.stringify({ ok: true, result })
 }
 
-async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli']) {
+async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli'], overrides: Partial<WorkerDeps> = {}) {
   return mountWorker({
     default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
       enablePolling: false,
@@ -42,7 +53,9 @@ async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli']) {
       readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
       readMascotAssets: async () => new Map(),
       readDbBotGroups: async () => [],
-      runOrcaCli
+      readLocalIdentities: async () => [localBot],
+      runOrcaCli,
+      ...overrides
     }),
     deactivate
   }, {
@@ -164,71 +177,110 @@ test('retains visible Bots when status or one peer fails and never replays a fai
     assert.equal(res.code, 'open_failed')
     assert.equal(res.message?.includes(marker), false)
     assert.equal(opens.length, before + 1)
-    assert.deepEqual(opens.at(-1), ['bot', 'chats', 'open', 'home', '--bot', local.name, '--focus', '--json'])
+    assert.deepEqual(opens.at(-1), ['bot', 'chats', 'open', 'home', '--bot', local.id, '--focus', '--json'])
   }
   assert.equal(worker.host.callsOf('workspace.open').length, 0)
   await worker.deactivate()
 })
 
-for (const targetType of ['bot', 'chat'] as const) {
-  test(`revalidates a local ${targetType} after 4263 ms but blocks timeout and identity mismatch`, async () => {
-    const local = { id: 'local-id', name: '示例本地' }
-    const chatId = targetType === 'bot' ? 'home' : 'history'
-    const input = {
-      targetType, host: 'local', botId: local.id, botName: local.name,
-      ...(targetType === 'chat' ? { chatId } : {})
-    }
-    let elapsedMs = 4263
-    let rosterId = local.id
-    const limits: (number | undefined)[] = []
-    const calls: string[][] = []
-    const worker = await mountRoutingWorker(async (args, limit) => {
-      calls.push(args)
-      if (args[1] === 'list') {
-        limits.push(limit)
-        // Model the CLI deadline without sleeping or invoking a real command.
-        if (limit !== undefined && elapsedMs > limit) throw Object.assign(new Error('timeout'), { killed: true })
-        return cliJson({ bots: [{ ...local, id: rosterId }] })
-      }
-      if (args[2] === 'open') return cliJson({ focused: true, chatId: args[3] })
-      return cliJson({ chats: [{ id: 'home', home: true }, { id: 'history' }] })
-    })
-    const result = await worker.request('bots.openChat', input)
-    assert.deepEqual(result, { ok: true, targetType, chatId })
-    assert.deepEqual(calls, [
-      ['bot', 'list', '--json'],
-      ['bot', 'chats', '--bot', local.name, '--json'],
-      ['bot', 'chats', 'open', chatId, '--bot', local.name, '--focus', '--json']
-    ])
-
+test('reads real bot.json identities, opens the cached local Home and refuses deleted, replaced or renamed Bots', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bcc-identities-'))
+  for (const slug of ['example-2', 'old', 'invalid']) await mkdir(join(dir, slug))
+  const path = join(dir, 'example-2', 'bot.json')
+  await writeFile(path, JSON.stringify(localBot))
+  await writeFile(join(dir, 'old', 'bot.json'), JSON.stringify({ ...localBot, id: 'inactive' }))
+  await writeFile(join(dir, 'invalid', 'bot.json'), '{')
+  const calls: string[][] = []
+  const worker = await mountRoutingWorker(async (args) => {
+    calls.push(args)
+    return cliJson(args[1] === 'list' ? { bots: [localBot] } : { worktrees: [localHome] })
+  }, { readLocalIdentities: () => readLocalIdentities(dir) })
+  try {
+    await worker.request('bots.snapshot', { force: true })
     calls.length = 0
-    elapsedMs = 8001
-    const timeout = await worker.request('bots.openChat', input)
-    assert.equal(timeout.ok, false)
-    assert.equal(timeout.code, 'open_failed')
-    elapsedMs = 4263
-    rosterId = 'replacement'
-    const mismatch = await worker.request('bots.openChat', input)
-    assert.equal(mismatch.ok, false)
-    assert.equal(mismatch.code, 'missing_bot')
-    assert.deepEqual(limits, [8000, 8000, 8000])
-    assert.deepEqual(calls, [['bot', 'list', '--json'], ['bot', 'list', '--json']])
-    assert.equal(worker.host.callsOf('workspace.open').length, 0)
+    for (const input of [localInput, { ...localInput, folderWorkspaceId: 'folder:here' }]) {
+      const res = await worker.request('bots.openChat', input)
+      assert.deepEqual(res, { ok: true, targetType: 'bot', workspaceId: 'folder:here' })
+    }
+    for (const hint of ['other', 'folder:bot-group-member-internal', 'folder:folder:here', '']) {
+      assert.equal((await worker.request('bots.openChat', { ...localInput, folderWorkspaceId: hint })).code, 'workspace_mismatch')
+    }
+    for (const replacement of [{ ...localBot, id: 'new-id' }, { ...localBot, name: '改名' }, null]) {
+      if (replacement) await writeFile(path, JSON.stringify(replacement))
+      else await rm(path)
+      for (const input of [localInput, { ...localInput, targetType: 'chat' as const, chatId: 'history' }]) {
+        assert.equal((await worker.request('bots.openChat', input)).code, 'missing_bot')
+      }
+    }
+    assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:here' }, { workspaceId: 'folder:here' }])
+    assert.deepEqual(calls, [])
+  } finally {
     await worker.deactivate()
-  })
-}
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
-test('keeps the 2 second roster deadline for remote history and never falls back on timeout', async () => {
+test('falls back only to scoped chats for a missing or refused local Home and focuses the exact history tab', async () => {
+  let homes = [localHome]
+  const calls: string[][] = []
+  const worker = await mountRoutingWorker(async (args) => {
+    calls.push(args)
+    if (args[1] === 'list') return cliJson({ bots: [localBot] })
+    if (args[1] === 'ps') return cliJson({ worktrees: homes })
+    if (args[2] === 'open') return cliJson({ focused: true, chatId: args[3] })
+    return cliJson({ chats: [{ id: 'home', home: true }, { id: 'history' }] })
+  })
+  worker.host.respond('workspace.open', { opened: false })
+  for (const scenario of ['cold', 'not-opened', 'history', 'missing']) {
+    if (scenario === 'missing') homes = []
+    if (scenario !== 'cold') await worker.request('bots.snapshot', { force: true })
+    calls.length = 0
+    const input = scenario === 'history' ? { ...localInput, targetType: 'chat' as const, chatId: 'history' } : localInput
+    const chatId = scenario === 'history' ? 'history' : 'home'
+    assert.deepEqual(await worker.request('bots.openChat', input), { ok: true, targetType: input.targetType, chatId })
+    assert.deepEqual(calls, [
+      ['bot', 'chats', '--bot', localBot.id, '--json'],
+      ['bot', 'chats', 'open', chatId, '--bot', localBot.id, '--focus', '--json']
+    ])
+  }
+  assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:here' }])
+  await worker.deactivate()
+})
+
+test('keeps a bounded, node-only roster deadline for remote history and never falls back on timeout', async () => {
   const calls: { args: string[]; limit?: number }[] = []
   const worker = await mountRoutingWorker(async (args, limit) => {
     calls.push({ args, limit })
-    throw Object.assign(new Error('timeout'), { killed: true })
+    return new Promise<string>(() => {})
   })
   const result = await worker.request('bots.openChat', { ...pairedInput, targetType: 'chat', chatId: 'history' })
-  assert.equal(result.ok, false)
   assert.equal(result.code, 'open_failed')
-  assert.deepEqual(calls, [{ args: ['bot', 'list', '--json'], limit: 2000 }])
+  assert.deepEqual(calls, [{ args: scopedReads[0], limit: 50 }])
   assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  await worker.deactivate()
+})
+
+test('coalesces workspace changes without a full refresh and reuses the current snapshot for 10s', async () => {
+  let now = 10000
+  const calls: string[][] = []
+  const worker = await mountRoutingWorker(async (args) => {
+    calls.push(args)
+    return cliJson(args[1] === 'list' ? { bots: [localBot] } : { worktrees: [localHome] })
+  }, { now: () => now })
+  await worker.request('bots.snapshot', { force: true })
+  calls.length = 0
+  for (const workspaceId of ['folder:here', 'folder:there', 'folder:there']) {
+    await worker.emit('workspace.changed', { context: { workspaceId, branch: '', displayName: 'test', terminals: [] } })
+  }
+  await new Promise((r) => setTimeout(r, 210))
+  now += 9999
+  const snap = await worker.request('bots.snapshot', { force: false })
+  assert.equal(snap.activeWorkspaceId, 'folder:there')
+  assert.deepEqual(calls, [])
+  assert.deepEqual(worker.posts, [])
+  now += 1
+  await worker.request('bots.snapshot', { force: false })
+  assert.equal(calls.filter((args) => args[1] === 'list').length, 1)
   await worker.deactivate()
 })
 
@@ -299,168 +351,185 @@ test('fetches once per reachable node, isolates timeouts and preserves local and
   await worker.deactivate()
 })
 
-test('retries a transient roster read only on the requested node, within one budget, and opens once', async () => {
-  const native = { id: pairedBot.id, name: pairedBot.name }
-  for (const fault of ['timeout', 'exception', 'reset', 'incomplete']) {
-    const calls: string[][] = []
-    const limits: number[] = []
-    let finishLate: ((raw: string) => void) | undefined
-    const worker = await mountRoutingWorker(async (args, limit) => {
-      calls.push(args)
-      if (args[1] === 'ps') return cliJson({ worktrees: [pairedHome] })
-      limits.push(limit ?? 0)
-      if (calls.length === 1) {
-        if (fault === 'timeout') return new Promise<string>((resolve) => {
-          const watchdog = setTimeout(() => resolve(cliJson({ bots: [] })), 250)
-          finishLate = (raw) => { clearTimeout(watchdog); resolve(raw) }
-        })
-        if (fault === 'exception') throw new Error('temporary read failure')
-        if (fault === 'reset') throw Object.assign(new Error('reset'), { code: 'ECONNRESET' })
-        return '{"ok":true,"result":'
-      }
-      // The same Bot on its own server has no server.on. Ignore forwarded peers.
-      return cliJson({ bots: [native, { ...pairedBot, server: { on: 'elsewhere' } }] })
-    })
-    const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
-    finishLate?.(cliJson({ bots: [pairedBot] }))
-    await Promise.resolve()
-    assert.deepEqual(result, { ok: true, targetType: 'bot', workspaceId: 'folder:paired-home' })
-    assert.deepEqual(calls, [
-      ['bot', 'list', '--json'],
-      ['bot', 'list', '--json', '--environment', pairedHost],
-      ['worktree', 'ps', '--json', '--environment', pairedHost]
-    ])
-    assert.ok(limits.every((ms) => ms > 0) && limits[0] + limits[1] <= 50)
-    assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:paired-home' }])
-    await worker.deactivate()
-  }
-})
-
-test('never replaces a failed fresh roster with cached identity or retries a negative answer', async () => {
-  const native = { name: pairedBot.name, id: pairedBot.id }
-  const cases = [
-    { first: 'throw', next: 'throw', code: 'open_failed', reads: 2 },
-    { first: 'throw', next: 'hang', code: 'open_failed', reads: 2 },
-    { first: 'throw', next: cliJson({ bots: [], unreachable: [pairedHost] }), code: 'remote_host_unreachable', reads: 2 },
-    { first: 'throw', next: cliJson({ bots: [{ name: pairedBot.name }] }), code: 'missing_bot', reads: 2 },
-    { first: 'throw', next: cliJson({ bots: [{ ...native, id: 'replaced' }] }), code: 'missing_bot', reads: 2 },
-    { first: 'throw', next: cliJson({ bots: [{ ...native, server: { on: 'other' } }] }), code: 'missing_bot', reads: 2 },
-    { first: 'throw', next: cliJson({ bots: [{ ...native, client: { name: 'other' } }] }), code: 'missing_bot', reads: 2 },
-    { first: 'throw', next: cliJson({ bots: [native, native] }), code: 'missing_bot', reads: 2 },
-    { first: cliJson({ bots: [], unreachable: [pairedHost] }), code: 'remote_host_unreachable', reads: 1 },
-    { first: cliJson({ bots: [{ ...pairedBot, id: 'different' }] }), code: 'missing_bot', reads: 1 },
-    { first: cliJson({ bots: [] }), code: 'missing_bot', reads: 1 },
-    { first: '{"ok":false}', code: 'open_failed', reads: 1 },
-    { first: 'cli-denied', code: 'open_failed', reads: 1 },
-    { first: 'denied', code: 'open_failed', reads: 1 }
-  ]
-  for (const scenario of cases) {
-    let warmup = true
-    const calls: string[][] = []
-    const worker = await mountRoutingWorker(async (args) => {
-      if (warmup) return args[1] === 'list' ? cliJson({ bots: [pairedBot] })
-        : cliJson({ worktrees: args.includes('--environment') ? [pairedHome] : [] })
-      calls.push(args)
-      const reply = calls.length === 1 ? scenario.first : scenario.next
-      if (reply === 'throw') throw new Error('temporary read failure')
-      if (reply === 'hang') return new Promise<string>((resolve) => {
-        setTimeout(() => resolve(cliJson({ bots: [native] })), 150)
-      })
-      if (reply === 'cli-denied') throw Object.assign(new Error('refused'), { stdout: '{"ok":false}' })
-      if (reply === 'denied') throw Object.assign(new Error('denied'), { code: 'EACCES' })
-      return reply ?? cliJson({ bots: [native] })
-    })
-    const snap = await worker.request('bots.snapshot', { force: true })
-    assert.equal(snap.soloBots[0].folderWorkspaceId, 'paired-home')
-    warmup = false
-    const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
-    assert.equal(result.code, scenario.code)
-    assert.equal(calls.length, scenario.reads)
-    assert.ok(calls.every((args) => args[0] === 'bot' && args[1] === 'list'))
-    assert.equal(worker.host.callsOf('workspace.open').length, 0)
-    await worker.deactivate()
-  }
-})
-
-test('revalidates Bot identity and workspace on click, refusing stale and forged panel data', async () => {
-  let roster = [pairedBot]
-  let homes = [pairedHome]
+test('opens a cached remote Home before any CLI work, coalesces checks and invalidates stale Homes without reopening', async () => {
+  const calls: string[][] = []
+  let warmup = true
   const worker = await mountRoutingWorker(async (args) => {
-    if (args[1] === 'list') return cliJson({ bots: roster })
-    if (args[1] === 'ps') return cliJson({ worktrees: args.includes('--environment') ? homes : [] })
-    throw new Error('Unexpected chat fallback')
+    if (warmup) return args[1] === 'list' ? cliJson({ bots: [pairedBot] })
+      : cliJson({ worktrees: args.includes('--environment') ? [pairedHome] : [] })
+    calls.push(args)
+    return args[1] === 'list' ? cliJson({ bots: [nativeBot] }) : cliJson({ worktrees: [] })
   })
-  const snapshot = await worker.request('bots.snapshot', { force: true })
-  const oldId = snapshot.soloBots[0].folderWorkspaceId
-  assert.equal(oldId, 'paired-home')
-  homes = [{ ...pairedHome, worktreeId: 'folder:replacement', address: undefined }]
-  for (const folderWorkspaceId of [oldId!, 'folder:another-bot', 'folder:folder:replacement', '']) {
+  await worker.request('bots.snapshot', { force: true })
+  warmup = false
+  for (const input of [pairedInput, { ...pairedInput, folderWorkspaceId: 'paired-home' }]) {
+    const result = await worker.request('bots.openChat', input)
+    assert.deepEqual(result, { ok: true, targetType: 'bot', workspaceId: 'folder:paired-home' })
+  }
+  assert.deepEqual(calls, [])
+  await new Promise((resolve) => setTimeout(resolve, 160))
+  assert.deepEqual(calls, scopedReads)
+  assert.equal((await worker.request('bots.snapshot', { force: false })).soloBots[0].folderWorkspaceId, null)
+  assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'missing_workspace_id')
+  assert.equal(worker.host.callsOf('workspace.open').length, 2)
+  assert.deepEqual(calls, [...scopedReads, ...scopedReads])
+  await worker.deactivate()
+})
+
+test('cold remote and failed desktop opens verify only the selected node in parallel and never repeat the same failed open', async () => {
+  const calls: string[][] = []
+  let rosterReady: (() => void) | undefined
+  let warmup = false
+  const worker = await mountRoutingWorker(async (args, limit) => {
+    if (warmup) return args[1] === 'list' ? cliJson({ bots: [pairedBot] })
+      : cliJson({ worktrees: args.includes('--environment') ? [pairedHome] : [] })
+    calls.push(args)
+    assert.equal(limit, 50)
+    if (args[1] === 'list') {
+      // A serial implementation times out here before ps can release the roster.
+      await new Promise<void>((resolve) => { rosterReady = resolve })
+      return cliJson({ bots: [nativeBot, { ...pairedBot, server: { on: 'elsewhere' } }] })
+    }
+    rosterReady?.()
+    return cliJson({ worktrees: [pairedHome] })
+  })
+  assert.deepEqual(await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' }),
+    { ok: true, targetType: 'bot', workspaceId: 'folder:paired-home' })
+  assert.deepEqual(calls, scopedReads)
+  warmup = true
+  await worker.request('bots.snapshot', { force: true })
+  warmup = false
+  calls.length = 0
+  worker.host.respond('workspace.open', { opened: false })
+  const fail = await worker.request('bots.openChat', pairedInput)
+  assert.equal(fail.code, 'workspace_open_failed')
+  assert.deepEqual(calls, scopedReads)
+  assert.equal(worker.host.callsOf('workspace.open').length, 2)
+  await worker.deactivate()
+})
+
+test('rejects stale identity or hint, duplicate names and offline peers without making any click-time CLI calls', async () => {
+  let bots = [pairedBot]
+  let offline: string[] = []
+  const calls: string[][] = []
+  const worker = await mountRoutingWorker(async (args) => {
+    calls.push(args)
+    if (args[1] === 'list') return cliJson({ bots, unreachable: offline })
+    return cliJson({ worktrees: args.includes('--environment') ? [pairedHome] : [] })
+  })
+  const warmup = async () => {
+    await worker.request('bots.snapshot', { force: true })
+    calls.length = 0
+  }
+  await warmup()
+  for (const folderWorkspaceId of ['other', 'folder:bot-group-member-proxy', 'folder:folder:replacement', '']) {
     const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId })
-    assert.equal(result.ok, false)
     assert.equal(result.code, 'workspace_mismatch')
     assert.ok(result.message?.includes('刷新'))
   }
-  for (const change of [{ botId: 'other-id' }, { botName: 'other-name' }, { host: 'other' }, { host: 'local' }]) {
+  for (const change of [{ botId: 'other' }, { botName: 'new' }, { host: 'other' }, { host: 'local' }]) {
     const result = await worker.request('bots.openChat', { ...pairedInput, ...change })
     assert.equal(result.code, 'missing_bot')
   }
-  roster = [{ ...pairedBot, id: 'new-bot' }, pairedBot]
+  assert.deepEqual(calls, [])
+  bots = [pairedBot, { ...pairedBot, id: 'duplicate' }]
+  await warmup()
   assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'missing_bot')
-  roster = [pairedBot]
-  homes = [{ ...pairedHome, botHome: false }]
-  const missing = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
-  assert.equal(missing.code, 'missing_workspace_id')
-  assert.ok(missing.message?.includes('主工作区 ID'))
-  assert.equal(worker.host.callsOf('workspace.open').length, 0)
-  homes = [pairedHome]
-  const result = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'folder:paired-home' })
-  assert.deepEqual(result, { ok: true, targetType: 'bot', workspaceId: 'folder:paired-home' })
-  assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:paired-home' }])
-  await worker.deactivate()
-})
-
-test('reports unreachable nodes even with no Bot rows and rejects failed or malformed ps replies', async () => {
-  let offline = true
-  let output = ''
-  let requests = 0
-  const worker = await mountRoutingWorker(async (args) => {
-    if (args[1] === 'list') {
-      return offline ? cliJson({ bots: [], unreachable: [{ name: pairedHost }] }) : cliJson({ bots: [pairedBot] })
+  assert.deepEqual(calls, [])
+  offline = [pairedHost]
+  for (bots of [[pairedBot], []]) {
+    await warmup()
+    for (const input of [pairedInput, { ...pairedInput, targetType: 'chat' as const, chatId: 'history' }]) {
+      const result = await worker.request('bots.openChat', input)
+      assert.equal(result.code, 'remote_host_unreachable')
+      assert.ok(result.message?.includes('离线或不可达'))
     }
-    requests++
-    return output
-  })
-  const failed = await worker.request('bots.openChat', pairedInput)
-  assert.equal(failed.code, 'remote_host_unreachable')
-  assert.ok(failed.message?.includes('离线或不可达'))
-  assert.equal(requests, 0)
-  offline = false
-  for (output of ['bad JSON', '{"ok":false,"result":{"worktrees":[]}}', '{}']) {
-    const res = await worker.request('bots.openChat', pairedInput)
-    assert.equal(res.code, 'remote_host_unreachable')
+    assert.deepEqual(calls, [])
   }
-  assert.equal(requests, 3)
   assert.equal(worker.host.callsOf('workspace.open').length, 0)
   await worker.deactivate()
 })
 
-test('never opens from a truncated or unverified Bot list and keeps malformed remote records isolated', async () => {
-  let roster = cliJson({ bots: [pairedBot] })
-  let page = cliJson({ worktrees: [pairedHome], truncated: true, totalCount: 400 })
+test('fails closed on malformed or forwarded node rosters, truncated pages, invalid worktrees and stale hints', async () => {
+  let roster = ''
+  let page = cliJson({ worktrees: [pairedHome] })
+  const calls: string[][] = []
   const worker = await mountRoutingWorker(async (args) => {
-    if (args[1] === 'list') return roster
-    return args.includes('--environment') ? page : cliJson({ worktrees: [] })
+    calls.push(args)
+    if (args[1] === 'list') {
+      if (roster === 'throw') throw new Error('failed')
+      if (roster === 'hang') return new Promise<string>(() => {})
+      return roster
+    }
+    return page
   })
-  const truncated = await worker.request('bots.openChat', pairedInput)
-  assert.equal(truncated.code, 'missing_workspace_id')
-  page = cliJson({ worktrees: [null, { ...pairedHome, agents: [null, { state: 1 }] }] })
-  const snapshot = await worker.request('bots.snapshot', { force: true })
-  assert.equal(snapshot.soloBots[0].folderWorkspaceId, 'paired-home')
-  roster = '{"ok":false}'
-  const unavailable = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
-  assert.equal(unavailable.code, 'open_failed')
-  assert.ok(unavailable.message?.includes('无法核实'))
+  for (roster of ['throw', 'hang', '{"ok":false}', '{}', '{"ok":true,"result":']) {
+    assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'open_failed')
+  }
+  for (const bots of [[], [nativeBot, nativeBot], [pairedBot], [{ ...nativeBot, id: 'another' }],
+    [{ name: pairedBot.name }], [{ ...nativeBot, client: { name: 'other' } }]]) {
+    roster = cliJson({ bots })
+    assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'missing_bot')
+  }
+  roster = cliJson({ bots: [], unreachable: [{ name: pairedHost }] })
+  assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'remote_host_unreachable')
+  roster = cliJson({ bots: [nativeBot] })
+  assert.equal((await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'another' })).code, 'workspace_mismatch')
+  for (page of ['bad JSON', '{"ok":false,"result":{"worktrees":[]}}', '{}']) {
+    assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'remote_host_unreachable')
+  }
+  page = cliJson({ worktrees: [pairedHome], truncated: true, totalCount: 400 })
+  assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'missing_workspace_id')
+  assert.ok(calls.every((args) => args.includes('--environment') && args.includes(pairedHost)))
   assert.equal(worker.host.callsOf('workspace.open').length, 0)
+  await worker.deactivate()
+})
+
+test('rechecks a rejected remote Home and repairs the cached folder without following a stale hint', async () => {
+  const calls: string[][] = []
+  const replacement = { ...pairedHome, worktreeId: 'folder:replacement', address: undefined }
+  let warmup = true
+  const worker = await mountRoutingWorker(async (args) => {
+    calls.push(args)
+    if (args[1] === 'list') return cliJson({ bots: args.includes('--environment') ? [nativeBot] : [pairedBot] })
+    return cliJson({ worktrees: args.includes('--environment') ? (warmup ? [pairedHome] : [replacement]) : [] })
+  })
+  const snap = await worker.request('bots.snapshot', { force: true })
+  assert.equal(snap.soloBots[0].folderWorkspaceId, 'paired-home')
+  warmup = false
+  calls.length = 0
+  worker.host.respond('workspace.open', { opened: false })
+  const res = await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'paired-home' })
+  assert.equal(res.code, 'workspace_mismatch')
+  assert.deepEqual(calls, scopedReads)
+  assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:paired-home' }])
+  worker.host.respond('workspace.open', { opened: true })
+  assert.equal((await worker.request('bots.snapshot', { force: false })).soloBots[0].folderWorkspaceId, 'replacement')
+  assert.equal((await worker.request('bots.openChat', pairedInput)).workspaceId, 'folder:replacement')
+  assert.deepEqual(calls, scopedReads)
+  await worker.deactivate()
+})
+
+test('coalesces Bot agent events into a local status check without fetching a roster or avatars', async () => {
+  const calls: string[][] = []
+  let avatarReads = 0
+  const worker = await mountRoutingWorker(async (args) => {
+    calls.push(args)
+    if (args[1] === 'list') return cliJson({ bots: [localBot] })
+    return cliJson({ worktrees: [localHome] })
+  }, { readMascotAssets: async () => { avatarReads++; return new Map() } })
+  await worker.request('bots.snapshot', { force: true })
+  calls.length = 0
+  for (let i = 0; i < 6; i++) {
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'folder:here', paneKey: 'test', title: localBot.name, state: 'waiting', receivedAt: 1000 + i
+    })
+  }
+  await new Promise((resolve) => setTimeout(resolve, 1090))
+  assert.deepEqual(calls, [['worktree', 'ps', '--json']])
+  assert.equal(avatarReads, 1)
+  assert.equal((await worker.request('bots.snapshot', { force: false })).counts.waiting, 1)
+  assert.equal(worker.posts.length, 1)
   await worker.deactivate()
 })
 
@@ -468,7 +537,7 @@ test('retries a truncated node page and requires the desktop to confirm workspac
   const commands: string[][] = []
   const worker = await mountRoutingWorker(async (args) => {
     commands.push(args)
-    if (args[1] === 'list') return cliJson({ bots: [pairedBot] })
+    if (args[1] === 'list') return cliJson({ bots: [nativeBot] })
     if (!args.includes('--limit')) return cliJson({ worktrees: [], truncated: true, totalCount: 101 })
     return cliJson({ worktrees: [pairedHome], truncated: false })
   })
@@ -488,7 +557,10 @@ test('only reports focus for an exact active chat and never substitutes a paired
   const opens: string[][] = []
   let output = cliJson({ focused: false })
   const worker = await mountRoutingWorker(async (args) => {
-    if (args[1] === 'list') return cliJson({ bots: [pairedBot, { id: 'local-bot', name: '本机助手' }] })
+    if (args[1] === 'list') {
+      assert.deepEqual(args, scopedReads[0])
+      return cliJson({ bots: [nativeBot] })
+    }
     if (args[2] === 'open') {
       opens.push(args)
       return output
@@ -500,7 +572,7 @@ test('only reports focus for an exact active chat and never substitutes a paired
       { id: 'hidden', lastAsked: 'You are responding in the shared group "private"' }
     ] })
   })
-  const local = { targetType: 'bot' as const, botName: '本机助手', botId: 'local-bot', host: 'local' }
+  const local = localInput
   const chat = { ...pairedInput, targetType: 'chat' as const, chatId: 'history' }
   for (const chatId of ['unknown', 'closed', 'hidden', '']) {
     const res = await worker.request('bots.openChat', { ...chat, chatId })
@@ -519,8 +591,8 @@ test('only reports focus for an exact active chat and never substitutes a paired
     assert.ok(res.message?.includes('未确认聚焦'))
   }
   assert.deepEqual(opens, [
-    ['bot', 'chats', 'open', 'home', '--bot', local.botName, '--focus', '--json'],
-    ['bot', 'chats', 'open', 'history', '--bot', pairedBot.name, '--focus', '--json', '--environment', pairedHost]
+    ['bot', 'chats', 'open', 'home', '--bot', local.botId, '--focus', '--json'],
+    ['bot', 'chats', 'open', 'history', '--bot', pairedBot.id, '--focus', '--json', '--environment', pairedHost]
   ])
   for (output of [
     cliJson({}), cliJson({ focused: true, chatId: 'home' }), cliJson({ focused: true, opened: false }),
@@ -936,10 +1008,7 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
   assert.equal(opened.chatId, undefined)
   assert.equal(opened.workspaceId, 'folder:paired-home')
   assert.deepEqual(host.callsOf('workspace.open').at(-1), { workspaceId: 'folder:paired-home' })
-  assert.deepEqual(cliCalls.slice(beforeClick), [
-    ['bot', 'list', '--json'],
-    ['worktree', 'ps', '--json', '--environment', pairedHost]
-  ])
+  assert.deepEqual(cliCalls.slice(beforeClick), [])
 
   // Trigger refresh command and agent status event
   const cmdMsg = await worker.command('bot-command-center.refresh')
@@ -964,6 +1033,10 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   const mockDeps: Partial<WorkerDeps> = {
     enablePolling: false,
     now: () => 1700000000000,
+    readLocalIdentities: async () => [
+      { id: 'bot-designer', name: '示例项目团队设计师' },
+      { id: 'bot-proxy-only', name: '仅代理会话Bot' }
+    ],
     readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
     readMascotAssets: async () => new Map(),
     readDbBotGroups: async () => [
@@ -1024,14 +1097,16 @@ test('enforces strict targetType isolation and blocks group-member proxy session
         })
       }
       if (args[0] === 'worktree' && args[1] === 'ps') {
-        return JSON.stringify({ ok: true, result: { worktrees: [] } })
+        return cliJson({ worktrees: [{
+          bot: '示例项目团队设计师', hostId: 'local', botHome: true, worktreeId: 'folder:single-bot-home'
+        }] })
       }
       if (args[0] === 'bot' && args[1] === 'chats' && args[2] === 'open') {
         return JSON.stringify({ ok: true, result: { focused: true } })
       }
       if (args[0] === 'bot' && args[1] === 'chats') {
         const botName = args[args.indexOf('--bot') + 1]
-        if (botName === '仅代理会话Bot') {
+        if (botName === 'bot-proxy-only') {
           return JSON.stringify({
             ok: true,
             result: {
@@ -1121,6 +1196,16 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   assert.equal(cliCalls.length, 0)
   assert.equal(host.callsOf('workspace.open').length, 1)
 
+  for (const change of [
+    { groupId: 'db:unknown', folderWorkspaceId: 'demo-group-workspace' },
+    { groupId: 'db:demo-group-1', folderWorkspaceId: 'folder:bot-group-member-demo-designer' },
+    { groupId: 'db:demo-group-1', folderWorkspaceId: 'single-bot-home' },
+    { groupId: 'db:demo-group-1', host: 'other-node' }
+  ]) {
+    assert.equal((await worker.request('bots.openGroupChat', { targetType: 'group', ...change })).ok, false)
+  }
+  assert.equal(host.callsOf('workspace.open').length, 1)
+
   // 1b. Missing folderWorkspaceId returns clear error and never falls back to member bot
   const missingWsRes = await worker.request('bots.openGroupChat', {
     targetType: 'group',
@@ -1132,6 +1217,11 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   assert.ok(missingWsRes.message?.includes('缺少关联的群聊工作区 ID'))
   assert.equal(cliCalls.length, 0)
   assert.equal(host.callsOf('workspace.open').length, 1)
+
+  host.respond('workspace.open', { opened: false })
+  const unconfirmed = await worker.request('bots.openGroupChat', { targetType: 'group', groupId: 'demo-group-1' })
+  assert.equal(unconfirmed.code, 'workspace_open_failed')
+  host.respond('workspace.open', { opened: true })
 
   // 1c. workspace.open failure returns clear error and never falls back to member bot or proxy session
   failWorkspaceOpen = true
@@ -1190,7 +1280,8 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   assert.equal(proxyOnlyBot.code, 'no_active_chat')
   assert.equal(cliCalls.some((c) => c.includes('open')), false)
 
-  // 5. Real single-bot open skips proxy sessions and opens Home Chat
+  // 5. A thrown workspace.open falls back to the exact Bot and skips proxies.
+  failWorkspaceOpen = true
   const realHome = await worker.request('bots.openChat', {
     targetType: 'bot',
     botName: '示例项目团队设计师'
@@ -1198,6 +1289,10 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   assert.equal(realHome.ok, true)
   assert.equal(realHome.targetType, 'bot')
   assert.equal(realHome.chatId, 'designer-home')
+  assert.deepEqual(cliCalls.slice(-2), [
+    ['bot', 'chats', '--bot', 'bot-designer', '--json'],
+    ['bot', 'chats', 'open', 'designer-home', '--bot', 'bot-designer', '--focus', '--json']
+  ])
   assert.ok(cliCalls.some((c) => c.includes('open') && c.includes('designer-home')))
   assert.equal(cliCalls.some((c) => c.includes('bot-group-member-')), false)
 

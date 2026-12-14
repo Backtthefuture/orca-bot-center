@@ -276,7 +276,7 @@ test('shows clear offline and missing-workspace hints in both views and for empt
   const offline = { ...remote, hostUnreachable: true, hostLabel: 'Node <1>' }
   const missing = { ...remote, id: 'missing', folderWorkspaceId: null }
   assert.ok(botOpenError(offline).includes('离线或不可达'))
-  assert.ok(botOpenError(missing).includes('缺少主工作区 ID'))
+  assert.equal(botOpenError(missing), '') // Let the worker verify the node on demand.
   assert.equal(botOpenError(missing, 'active-chat'), '')
   assert.equal('folderWorkspaceId' in buildOpenChatPayload(missing), false)
   const host = { id: 'node-2', label: 'Node <2>', isRemote: true, unreachable: true, count: 0 }

@@ -39,6 +39,8 @@ export interface WorktreeAgentRecord {
   state?: string | null
   mainAgent?: { state?: string | null } | null
   conversationName?: string | null
+  taskTitle?: string | null
+  displayName?: string | null
   activity?: { status?: string | null; title?: string | null } | null
   updatedAt?: number | null
 }
@@ -563,10 +565,21 @@ export function inferBotStatus(
   bot: RawBotEntry,
   worktrees: readonly WorktreeRecord[],
   liveSignals: readonly LiveAgentSignal[]
-): { status: BotStatus; unread: boolean; lastActivityAt: number | null } {
+): { status: BotStatus; unread: boolean; lastActivityAt: number | null; activeSessionTitle: string | null } {
   let unread = false
   let lastActivityAt: number | null = null
   let inferred: BotStatus = bot.paused ? 'paused' : 'idle'
+  let activeSessionTitle: string | null = null
+  let sessionTitlePriority = -1
+
+  const pickSessionTitle = (candidate: string | null | undefined, priority: number): void => {
+    const trimmed = typeof candidate === 'string' ? candidate.trim() : ''
+    if (!trimmed || trimmed === bot.name || trimmed === 'Home Chat') return
+    if (priority >= sessionTitlePriority) {
+      sessionTitlePriority = priority
+      activeSessionTitle = trimmed
+    }
+  }
 
   const botWorktrees = worktrees.filter((w) => matchesBotWorktree(bot, w))
 
@@ -585,6 +598,9 @@ export function inferBotStatus(
         const st = mapAgentStateToBotStatus(ag.state) ?? mapAgentStateToBotStatus(ag.mainAgent?.state)
         if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
           inferred = st
+        }
+        if (st) {
+          pickSessionTitle(ag.taskTitle ?? ag.activity?.title ?? ag.conversationName ?? ag.displayName, STATUS_PRIORITY[st])
         }
         if (typeof ag.updatedAt === 'number' && Number.isFinite(ag.updatedAt)) {
           if (lastActivityAt === null || ag.updatedAt > lastActivityAt) {
@@ -606,10 +622,13 @@ export function inferBotStatus(
       if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
         inferred = st
       }
+      if (st) {
+        pickSessionTitle(sig.title, STATUS_PRIORITY[st])
+      }
     }
   }
 
-  return { status: inferred, unread, lastActivityAt }
+  return { status: inferred, unread, lastActivityAt, activeSessionTitle }
 }
 
 export function countStatuses(bots: readonly BotItem[]): StatusCounts {
@@ -664,7 +683,7 @@ export function buildBotsSnapshot(params: {
     const avatar = meta?.avatar ?? null
     const agent = raw.agent !== 'unknown' ? raw.agent : meta?.agent ?? 'unknown'
     const { emoji, accentColor } = deriveBotVisual(raw.name, avatar, raw.specialty)
-    const { status, unread, lastActivityAt } = inferBotStatus(raw, worktrees, liveSignals)
+    const { status, unread, lastActivityAt, activeSessionTitle } = inferBotStatus(raw, worktrees, liveSignals)
     const isRemote = raw.host !== 'local'
     const hostUnreachable = isRemote && unreachableSet.has(raw.host)
     // Current CLI worktree summaries identify bots by name, not by bot UUID.
@@ -719,7 +738,8 @@ export function buildBotsSnapshot(params: {
       lastActivityAt,
       groupId: null,
       folderWorkspaceId,
-      hostUnreachable
+      hostUnreachable,
+      ...(activeSessionTitle ? { activeSessionTitle } : {})
     }
   })
 

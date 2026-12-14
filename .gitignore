@@ -1,5 +1,7 @@
 node_modules/
 .orca/
+float/dist/
+float/verify-shots/
 .DS_Store
 *.log
 *.tmp

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-command-center",
   "name": "Bot 指挥台",
-  "version": "1.0.3",
+  "version": "1.3.0",
   "description": "右侧边栏多节点 Bot 指挥台：按群组与独立分区实时总览本机与远端 Bot 状态，支持宫格/列表切换与一键直达会话。",
   "author": {
     "name": "Backtthefuture",
