@@ -7,6 +7,7 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { resolveFloatAppPath, resolveOrcaAppPath, startLocalBridge, type BridgeDiscoveryInfo } from './bridge'
 import { activateWithDeps, deactivate } from './main'
+import type { BotsSnapshot } from './protocol'
 
 test('resolveOrcaAppPath extracts Mac .app bundle without scanning directories', () => {
   assert.equal(
@@ -445,22 +446,20 @@ test('worker integrates local bridge, tracks activeWorkspaceId, and handles bots
           readLocalIdentities: async () => [{ id: 'bot-1', name: 'Demo开发' }],
           readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
           readMascotAssets: async () => new Map(),
-          readDbBotGroups: async () => [
-            {
-              id: 'db:g-live',
-              rawId: 'g-live',
-              name: 'Demo团队',
-              icon: '👥',
-              host: 'local',
-              folder: 'group-demo',
-              folderWorkspaceId: 'grp-ws-1',
-              memberKeys: ['bot-1'],
-              memberSessions: [],
-              latestPreview: null,
-              latestAuthor: null,
-              lastActivityAt: null
-            }
-          ],
+          readDbBotGroups: async () => ['g-live', 'g-other'].map((id, i) => ({
+            id: `db:${id}`,
+            rawId: id,
+            name: `Demo团队${i + 1}`,
+            icon: '👥',
+            host: 'local',
+            folder: 'group-demo',
+            folderWorkspaceId: `grp-ws-${i + 1}`,
+            memberKeys: ['bot-1'],
+            memberSessions: [],
+            latestPreview: null,
+            latestAuthor: null,
+            lastActivityAt: null
+          })),
           runOrcaCli: async (args) => {
             if (args[0] === 'bot' && args[1] === 'list') {
               return JSON.stringify({
@@ -502,6 +501,18 @@ test('worker integrates local bridge, tracks activeWorkspaceId, and handles bots
     const floatRes = await worker.request('bots.openFloatWindow', undefined)
     assert.equal(floatRes.ok, true)
     assert.equal(launched, 1)
+
+    const data = await fetch(`http://127.0.0.1:${info.port}/snapshot`, {
+      headers: { Authorization: `Bearer ${info.token}` }
+    })
+    const { snapshot } = await data.json() as { snapshot: BotsSnapshot }
+    assert.equal(snapshot.counts.all, 1)
+    assert.equal(snapshot.soloBots.length, 0)
+    assert.deepEqual(snapshot.groups.map((g) => g.botIds), [['bot-1'], ['bot-1']])
+    for (const group of snapshot.groups) {
+      assert.deepEqual(group.bots[0].groupIds, ['db:g-live', 'db:g-other'])
+      assert.deepEqual(group.bots[0].groupNames, ['Demo团队1', 'Demo团队2'])
+    }
 
     const res = await fetch(`http://127.0.0.1:${info.port}/open-group`, {
       method: 'POST',

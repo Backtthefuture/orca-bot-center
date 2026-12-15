@@ -12,7 +12,9 @@ import {
   renderHostOptionsHtml,
   renderManagerHtml,
   renderSectionsHtml,
-  renderStatusPillsHtml
+  renderStatusPillsHtml,
+  selectPanelWorkspace,
+  toggleDraftMembership
 } from './panel-core.js'
 
 const STORAGE_VIEW_KEY = 'ui.viewMode'
@@ -40,6 +42,8 @@ const elCloseManagerBtn = document.getElementById('closeManagerBtn')
 const elToast = document.getElementById('toast')
 
 let toastTimer = null
+let openSequence = 0
+let focusedWorkspace
 
 function showToast(message, isError = false) {
   if (!elToast) return
@@ -70,9 +74,34 @@ function findGroupById(groupId) {
   return (state.snapshot?.groups || state.snapshot?.teams || []).find((g) => g.id === groupId) || null
 }
 
-function mergeAvatarAssets(snapshot) {
+function handleGroupClick(target) {
+  const button = target.closest('[data-open-group]')
+  if (!button) return false
+  const group = findGroupById(button.dataset.openGroup)
+  if (group) void openGroup(group)
+  else showToast('未找到对应的群组，请刷新后重试。', true)
+  return true
+}
+
+function acceptSnapshot(snapshot) {
   if (snapshot?.avatarAssets && typeof snapshot.avatarAssets === 'object') {
     Object.assign(state.avatarCache, snapshot.avatarAssets)
+  }
+  state.snapshot = snapshot
+  const workspaceId = focusedWorkspace === undefined ? snapshot.activeWorkspaceId : focusedWorkspace
+  if (workspaceId !== undefined) selectPanelWorkspace(state, workspaceId)
+}
+
+// Focus changes are independent of roster changes. Patch every occurrence
+// without remounting the cards or disturbing the custom group editor.
+function syncSelection() {
+  if (!elPanelScroll) return
+  for (const card of elPanelScroll.querySelectorAll('[data-open-bot]')) {
+    card.classList.toggle('selected', card.dataset.openBot === state.selectedBotId &&
+      card.dataset.botHost === state.selectedBotHost)
+  }
+  for (const button of elPanelScroll.querySelectorAll('[data-open-group]')) {
+    button.closest('.group-header-a')?.classList.toggle('selected', button.dataset.openGroup === state.selectedGroupId)
   }
 }
 
@@ -138,8 +167,7 @@ async function fetchSnapshot(force = false) {
   elRefreshBtn?.classList.add('spinning')
   try {
     const snapshot = await orca.plugin.request('bots.snapshot', { force: Boolean(force) })
-    mergeAvatarAssets(snapshot)
-    state.snapshot = snapshot
+    acceptSnapshot(snapshot)
     state.loading = false
     if (!state.managerOpen) {
       state.draftGroups = (snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
@@ -161,9 +189,11 @@ async function openBot(bot, chatId) {
     return
   }
   if (typeof orca === 'undefined' || !orca?.plugin) return
+  const sequence = ++openSequence
   try {
     const payload = buildOpenChatPayload(bot, chatId)
     const res = await orca.plugin.request('bots.openChat', payload)
+    if (sequence !== openSequence) return
     if (!res?.ok) {
       showToast(res?.message || `无法打开「${bot.name}」的会话`, true)
       return
@@ -171,27 +201,33 @@ async function openBot(bot, chatId) {
     state.selectedBotId = bot.id
     state.selectedBotHost = bot.host
     state.selectedGroupId = null
-    render()
+    if (res.workspaceId) focusedWorkspace = res.workspaceId
+    syncSelection()
     if (res.message) showToast(res.message)
   } catch (err) {
+    if (sequence !== openSequence) return
     showToast(`打开会话失败：${err?.message || String(err)}`, true)
   }
 }
 
 async function openGroup(group) {
   if (!group || typeof orca === 'undefined' || !orca?.plugin) return
+  const sequence = ++openSequence
   try {
     const payload = buildOpenGroupChatPayload(group)
     const res = await orca.plugin.request('bots.openGroupChat', payload)
+    if (sequence !== openSequence) return
     if (res?.ok) {
       state.selectedGroupId = group.id
       state.selectedBotId = null
       state.selectedBotHost = null
-      render()
+      if (res.workspaceId) focusedWorkspace = res.workspaceId
+      syncSelection()
     } else {
       showToast(res?.message || `无法打开「${group.name}」群聊`, true)
     }
   } catch (err) {
+    if (sequence !== openSequence) return
     showToast(`打开群聊失败：${err?.message || String(err)}`, true)
   }
 }
@@ -254,16 +290,17 @@ async function saveDraftGroups() {
       .filter((g) => g.name.length > 0)
 
     const res = await orca.plugin.request('bots.saveCustomGroups', { groups: cleaned })
-    if (res?.snapshot) {
-      mergeAvatarAssets(res.snapshot)
-      state.snapshot = res.snapshot
-      state.draftGroups = (res.snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
+    if (!res?.ok || !res.snapshot) {
+      showToast(res?.message || '无法确认自定义分组是否已保存，请刷新核对。', true)
+      return
     }
+    acceptSnapshot(res.snapshot)
+    state.draftGroups = (res.snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))
     state.managerOpen = false
     render()
-    showToast('群组已保存')
+    showToast('自定义分组已保存')
   } catch (err) {
-    showToast(`保存群组失败：${err?.message || String(err)}`, true)
+    showToast(`保存自定义分组失败，${err?.message || String(err)}`, true)
   }
 }
 
@@ -331,6 +368,7 @@ elSaveGroupsBtn?.addEventListener('click', () => {
 
 elSearchInput?.addEventListener('input', (e) => {
   state.search = e.target.value || ''
+  state.searchCollapsed = {}
   render()
 })
 
@@ -361,19 +399,15 @@ elPanelScroll?.addEventListener('click', (e) => {
     e.stopPropagation()
     const gid = toggleEl.getAttribute('data-toggle-group')
     if (gid) {
-      state.collapsed[gid] = !state.collapsed[gid]
-      persistCollapsed()
+      const collapsed = state.search.trim() ? state.searchCollapsed : state.collapsed
+      collapsed[gid] = !collapsed[gid]
+      if (collapsed === state.collapsed) persistCollapsed()
       render()
     }
     return
   }
 
-  const groupOpenEl = e.target.closest('[data-open-group]')
-  if (groupOpenEl) {
-    const group = findGroupById(groupOpenEl.getAttribute('data-open-group'))
-    if (group) void openGroup(group)
-    return
-  }
+  if (handleGroupClick(e.target)) return
 
   const botEl = e.target.closest('[data-open-bot]')
   if (botEl) {
@@ -397,6 +431,7 @@ elChatsDrawer?.addEventListener('click', (e) => {
 })
 
 elManagerList?.addEventListener('click', (e) => {
+  if (handleGroupClick(e.target)) return
   const delBtn = e.target.closest('[data-mgr-delete]')
   if (delBtn) {
     const gid = delBtn.getAttribute('data-mgr-delete')
@@ -406,21 +441,8 @@ elManagerList?.addEventListener('click', (e) => {
   }
   const chip = e.target.closest('[data-mgr-toggle-bot]')
   if (chip) {
-    const raw = chip.getAttribute('data-mgr-toggle-bot') || ''
-    const [gid, botId] = raw.split('::')
-    if (!gid || !botId) return
-    for (const g of state.draftGroups) {
-      if (g.id === gid) {
-        if (g.botIds.includes(botId)) {
-          g.botIds = g.botIds.filter((id) => id !== botId)
-        } else {
-          g.botIds = [...g.botIds, botId]
-        }
-      } else {
-        // Keep each bot in at most one custom group.
-        g.botIds = g.botIds.filter((id) => id !== botId)
-      }
-    }
+    const gid = chip.closest('[data-mgr-group]')?.getAttribute('data-mgr-group')
+    toggleDraftMembership(state.draftGroups, gid, chip.getAttribute('data-mgr-toggle-bot'))
     render()
   }
 })
@@ -449,6 +471,11 @@ async function init() {
   if (typeof orca.on === 'function') {
     orca.on('theme', ({ colorScheme }) => {
       document.documentElement.dataset.theme = colorScheme
+    })
+    orca.on('workspace.changed', ({ context }) => {
+      focusedWorkspace = context?.workspaceId ?? null
+      selectPanelWorkspace(state, focusedWorkspace)
+      syncSelection()
     })
   }
 
@@ -483,8 +510,7 @@ async function init() {
     }).catch(() => {})
 
     orca.plugin.on('bots.updated', (snapshot) => {
-      mergeAvatarAssets(snapshot)
-      state.snapshot = snapshot
+      acceptSnapshot(snapshot)
       state.loading = false
       if (!state.managerOpen) {
         state.draftGroups = (snapshot.customGroups || []).map((g) => ({ ...g, botIds: [...g.botIds] }))

@@ -7,12 +7,15 @@ import {
   buildOpenGroupChatPayload,
   createInitialPanelState,
   findPanelBot,
+  getAllBotsFromSnapshot,
   getVisibleSections,
   renderChatsDrawerHtml,
   renderHostOptionsHtml,
   renderManagerHtml,
   renderSectionsHtml,
-  renderStatusPillsHtml
+  renderStatusPillsHtml,
+  selectPanelWorkspace,
+  toggleDraftMembership
 } from './panel-core.js'
 
 const SAMPLE_SNAPSHOT = {
@@ -246,6 +249,9 @@ test('renders Plan A group header, 2-line grid names, list view, real avatars, c
     state.avatarCache
   )
   assert.ok(mgrHtml.includes('Orca 已有群组'))
+  assert.ok(mgrHtml.includes('「群组设置」中添加 Bot'))
+  assert.ok(mgrHtml.includes('data-open-group="db:group-demo" data-target-type="group"'))
+  assert.ok(mgrHtml.includes('Orca 群聊成员保持不变'))
   assert.ok(mgrHtml.includes('示例项目团队'))
   assert.ok(mgrHtml.includes('常用群组'))
   assert.ok(mgrHtml.includes('member-chip assigned'))
@@ -293,6 +299,86 @@ test('shows clear offline and missing-workspace hints in both views and for empt
     assert.ok(renderSectionsHtml([], state).includes('Node &lt;2&gt; 离线或不可达'))
   }
   assert.ok(renderHostOptionsHtml([host], host.id).includes('Node &lt;2&gt; (0) · 离线'))
+})
+
+test('shared cards in grid and list select together, search once, and keep every room clickable', () => {
+  const original = SAMPLE_SNAPSHOT.groups[0]
+  const shared = { ...original.bots[0], folderWorkspaceId: 'shared-home' }
+  const groups = ['甲组', '乙组', '丙组'].map((name, i) => ({
+    ...original, id: `db:team-${i}`, groupId: `team-${i}`, name, folderWorkspaceId: `room-${i}`,
+    bots: [{ ...shared }, ...(i === 1 ? [original.bots[1]] : [])]
+  }))
+  const snapshot = { ...SAMPLE_SNAPSHOT, groups, soloBots: [...SAMPLE_SNAPSHOT.soloBots, { ...shared }] }
+  assert.equal(getAllBotsFromSnapshot(snapshot).length, 3)
+  assert.equal(findPanelBot(snapshot, shared.id, shared.host)?.name, shared.name)
+  assert.equal(findPanelBot({ ...snapshot, soloBots: [{ ...shared, folderWorkspaceId: 'wrong' }] }, shared.id, shared.host), null)
+  for (const view of ['list', 'grid']) {
+    const state = { ...createInitialPanelState(view), snapshot, loading: false, collapsed: { 'db:team-0': true } }
+    selectPanelWorkspace(state, 'folder:shared-home')
+    const sections = getVisibleSections(snapshot, state)
+    assert.deepEqual(sections.map((s) => s.bots.length), [1, 2, 1, 1])
+    assert.deepEqual(sections.map((s) => s.workingCount), [1, 1, 1, 0])
+    const html = renderSectionsHtml(sections, state)
+    assert.equal(html.match(/data-open-bot="b1"/g)?.length, 3)
+    assert.equal(html.match(/bot-(?:card|row) selected/g)?.length, 3)
+    assert.equal(html.match(/group-block collapsed/g)?.length, 1)
+    for (const group of groups) {
+      assert.deepEqual(buildOpenGroupChatPayload(group), {
+        targetType: 'group', groupId: group.id, groupName: group.name,
+        host: group.host, folderWorkspaceId: group.folderWorkspaceId
+      })
+      assert.deepEqual(buildOpenChatPayload(group.bots[0]), buildOpenChatPayload(shared))
+      state.search = group.name
+      const result = getVisibleSections(snapshot, state)
+      assert.equal(result.length, 1)
+      assert.equal(result[0].id, group.id)
+      const markup = renderSectionsHtml(result, state)
+      assert.equal(markup.match(/data-open-bot="b1"/g)?.length, 1)
+      assert.ok(markup.includes('甲组、乙组、丙组'))
+      assert.equal(markup.includes('group-block collapsed'), false)
+    }
+    state.search = shared.name
+    const results = getVisibleSections(snapshot, state)
+    const resultHtml = renderSectionsHtml(results, state)
+    assert.equal(resultHtml.match(/data-open-group=/g)?.length, 3)
+    assert.equal(resultHtml.match(/data-open-bot="b1"/g)?.length, 1)
+    assert.ok(resultHtml.includes('class="group-count">2</span>'))
+    assert.ok(resultHtml.includes('1 等你'))
+    selectPanelWorkspace(state, 'folder:room-1')
+    const inGroup = renderSectionsHtml(results, state)
+    assert.equal(inGroup.match(/group-header-a selected/g)?.length, 1)
+    assert.equal(inGroup.includes('bot-card selected') || inGroup.includes('bot-row selected'), false)
+    assert.equal(state.selectedGroupId, groups[1].id)
+  }
+})
+
+test('custom assignments are independent and the manager has one choice per host and Bot', () => {
+  const draft = ['p', 'q'].map((id) => ({ id, name: id, icon: '', botIds: [] as string[] }))
+  toggleDraftMembership(draft, 'p', 'b1')
+  const before = renderManagerHtml(draft, getAllBotsFromSnapshot(SAMPLE_SNAPSHOT), SAMPLE_SNAPSHOT, {})
+  assert.equal(before.match(/data-mgr-toggle-bot="b1" aria-pressed="true"/g)?.length, 1)
+  assert.equal(before.match(/data-mgr-toggle-bot="b1" aria-pressed="false"/g)?.length, 1)
+  toggleDraftMembership(draft, 'q', 'b1')
+  assert.deepEqual(draft.map((g) => g.botIds), [['b1'], ['b1']])
+  const html = renderManagerHtml(draft, getAllBotsFromSnapshot(SAMPLE_SNAPSHOT), SAMPLE_SNAPSHOT, {})
+  assert.equal(html.match(/data-mgr-toggle-bot="b1"/g)?.length, 2)
+  toggleDraftMembership(draft, 'q', 'b1')
+  assert.deepEqual(draft.map((g) => g.botIds), [['b1'], []])
+})
+
+test('manager opens only the correct synced room and never offers native membership writes', () => {
+  const base = SAMPLE_SNAPSHOT.groups[0]
+  const groups = ['a', 'b', 'c'].map((id) => ({
+    ...base, id: `db:${id}`, groupId: id, name: `Team ${id}`,
+    canOpenGroupChat: id !== 'c', folderWorkspaceId: id === 'c' ? null : `room-${id}`
+  }))
+  const html = renderManagerHtml([], [], { groups }, {})
+  assert.equal(html.match(/data-open-group=/g)?.length, 2)
+  assert.ok(html.includes('data-open-group="db:a"'))
+  assert.ok(html.includes('data-open-group="db:b"'))
+  assert.ok(!html.includes('data-open-group="db:c"'))
+  assert.ok(html.includes('左侧栏打开'))
+  assert.ok(!html.includes('data-mgr-toggle-bot'))
 })
 
 test('builds strict JSON-safe RPC payloads with explicit targetType isolation', () => {

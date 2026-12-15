@@ -72,6 +72,14 @@ func runWindowChecks() {
                 precondition(prefs.string(forKey: "mode") == "float")
             }
             precondition(panel.frame.width == (expectedMode == "mini" ? 60 : 272))
+            if scenario == "shared" {
+                let script = try String(contentsOfFile: "tests/MultiGroupChecks.js", encoding: .utf8)
+                let result = try await web.evaluateJavaScript(script)
+                guard result as? String == "ok" else {
+                    print("Shared Bot DOM check failed: \(String(describing: result))")
+                    exit(2)
+                }
+            }
             let previous = expectedMode == "mini" ? "open-search" : "mode-mini"
             try await waitFor("""
                 (() => {

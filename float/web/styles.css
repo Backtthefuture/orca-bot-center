@@ -444,6 +444,13 @@ input:focus-visible {
 }
 
 /* Group cards in 群组管理 */
+.group-help {
+  margin: 0 5px 6px;
+  color: var(--mut);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
 .grp-wrap {
   margin-bottom: 5px;
 }
@@ -972,6 +979,12 @@ input:focus-visible {
 
 .search-row .face {
   --size: 27px;
+}
+
+.search-row .memberships {
+  display: block;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
 }
 
 .search-empty {

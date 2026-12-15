@@ -1,6 +1,8 @@
 // Pure panel state, filtering, and HTML rendering helpers.
 // Shared by src/panel.js (browser frame) and src/panel.test.ts (Node unit tests).
 
+import { botKey, membershipIndex } from '../float/web/membership.mjs'
+
 export const STATUS_LABELS = {
   working: '工作中',
   waiting: '等你处理',
@@ -33,6 +35,7 @@ export function createInitialPanelState(defaultView = 'grid') {
     selectedBotHost: null,
     selectedGroupId: null,
     collapsed: {},
+    searchCollapsed: {},
     managerOpen: false,
     draftGroups: [],
     avatarCache: {},
@@ -154,10 +157,22 @@ export function getVisibleSections(snapshot, state) {
     return true
   }
 
-  const rawGroups = snapshot.groups || snapshot.teams || []
-  for (const group of rawGroups) {
-    const matched = (group.bots || []).filter((b) => matchBot(b, group.name))
-    if (matched.length === 0) continue
+  const { groups, soloBots, byKey } = membershipIndex(snapshot)
+  const shown = new Set()
+  for (const group of groups) {
+    const matched = group.bots.filter((b) => matchBot(b, group.name))
+    const emptyRoom = group.source === 'db' && !group.bots.length && !snapshot.rosterError &&
+      state.hostFilter === 'all' && state.statusFilter === 'all' && group.name.toLowerCase().includes(q)
+    if (!matched.length && !emptyRoom) continue
+    // During a text search keep all matching room links but only one result
+    // card per Bot, with all its memberships. Normal browsing shows every row.
+    const visible = q ? matched.filter((bot) => {
+      const key = botKey(bot)
+      if (shown.has(key)) return false
+      shown.add(key)
+      return true
+    }).map((bot) => ({ ...bot, groupNames: [...byKey.get(botKey(bot)).names] })) : matched
+    if (!visible.length && group.source === 'custom') continue
     sections.push({
       id: group.id,
       groupId: group.groupId || null,
@@ -172,13 +187,14 @@ export function getVisibleSections(snapshot, state) {
       latestPreview: group.latestPreview || null,
       latestAuthor: group.latestAuthor || null,
       lastActivityAt: group.lastActivityAt ?? null,
-      bots: matched,
-      waitingCount: matched.filter((b) => b.status === 'waiting').length,
-      workingCount: matched.filter((b) => b.status === 'working').length
+      bots: visible,
+      members: group.bots,
+      waitingCount: group.bots.filter((b) => b.status === 'waiting').length,
+      workingCount: group.bots.filter((b) => b.status === 'working').length
     })
   }
 
-  const soloMatched = (snapshot.soloBots || []).filter((b) => matchBot(b, '独立 Bot'))
+  const soloMatched = soloBots.filter((b) => matchBot(b, '独立 Bot'))
   if (soloMatched.length > 0) {
     sections.push({
       id: 'solo-bots',
@@ -195,18 +211,39 @@ export function getVisibleSections(snapshot, state) {
 }
 
 export function getAllBotsFromSnapshot(snapshot) {
-  if (!snapshot) return []
-  const list = []
-  for (const group of snapshot.groups || snapshot.teams || []) {
-    for (const bot of group.bots || []) list.push(bot)
-  }
-  for (const bot of snapshot.soloBots || []) list.push(bot)
-  return list
+  return membershipIndex(snapshot).bots
 }
 
 export function findPanelBot(snapshot, id, host) {
-  const matches = getAllBotsFromSnapshot(snapshot).filter((bot) => bot.id === id && bot.host === host)
-  return matches.length === 1 ? matches[0] : null
+  const entry = membershipIndex(snapshot).byKey.get(botKey({ id, host }))
+  return entry && !entry.ambiguous && entry.bot.id === id && entry.bot.host === host ? entry.bot : null
+}
+
+export function selectPanelWorkspace(state, workspaceId) {
+  const id = (workspaceId || '').replace(/^folder:/, '')
+  const { groups, bots } = membershipIndex(state.snapshot)
+  const matches = (item) => id && item.folderWorkspaceId?.replace(/^folder:/, '') === id
+  const group = groups.find((g) => g.source === 'db' && matches(g))
+  // A paired workspace may have no local context. Keep its confirmed receipt.
+  const bot = id ? bots.find(matches) : bots.find((b) => b.isRemote && !b.hostUnreachable &&
+    b.host === state.selectedBotHost && b.id === state.selectedBotId)
+  state.selectedGroupId = group?.id ?? null
+  state.selectedBotId = group ? null : bot?.id ?? null
+  state.selectedBotHost = group ? null : bot?.host ?? null
+}
+
+export function toggleDraftMembership(groups, groupId, botId) {
+  const group = groups.find((g) => g.id === groupId)
+  if (!group || !botId) return
+  group.botIds = group.botIds.includes(botId)
+    ? group.botIds.filter((id) => id !== botId)
+    : [...group.botIds, botId]
+}
+
+function renderMemberships(bot, state) {
+  if (!state.search.trim() || !bot.groupNames?.length) return ''
+  const label = escapeHtml(bot.groupNames.join('、'))
+  return `<div class="bot-memberships" title="${label}">${label}</div>`
 }
 
 function botStatusLabel(bot) {
@@ -225,7 +262,7 @@ export function shortHostBadge(hostLabel) {
 }
 
 function renderGroupStackedAvatarsHtml(section, state) {
-  const previewBots = (section.bots || []).slice(0, 2)
+  const previewBots = (section.members || section.bots || []).slice(0, 2)
   if (previewBots.length === 0) {
     return `<span class="group-icon">${escapeHtml(section.icon || '👥')}</span>`
   }
@@ -248,7 +285,7 @@ function buildGroupSummaryText(section) {
   if (section.waitingCount > 0) parts.push(`${section.waitingCount} 等你`)
   if (section.workingCount > 0) parts.push(`${section.workingCount} 运行`)
   if (parts.length > 0) return parts.join(' · ')
-  const names = (section.bots || []).map((b) => b.name).join('、')
+  const names = (section.members || section.bots || []).map((b) => b.name).join('、')
   return names ? `成员：${names}` : '点击进入群聊'
 }
 
@@ -275,28 +312,29 @@ export function renderSectionsHtml(sections, state) {
 
   let html = ''
   for (const section of sections) {
-    const isCollapsed = Boolean(state.collapsed[section.id])
+    const isCollapsed = Boolean((state.search.trim() ? state.searchCollapsed : state.collapsed)[section.id])
+    const total = section.members?.length ?? section.bots.length
     html += `<div class="group-block ${isCollapsed ? 'collapsed' : ''}" data-group="${escapeHtml(section.id)}">`
 
     if (section.kind === 'group' && (section.source === 'db' || section.canOpenGroupChat)) {
       const groupSelected = state.selectedGroupId === section.id ? 'selected' : ''
       const summaryText = buildGroupSummaryText(section)
       const openTitle = section.canOpenGroupChat
-        ? escapeHtml(`点击进入「${section.name}」群聊`)
+        ? escapeHtml(`进入「${section.name}」群聊，可在「群组设置」中添加 Bot`)
         : escapeHtml(`「${section.name}」暂未关联本机群聊工作区，请从左侧边栏打开`)
       const actionTagHtml = section.canOpenGroupChat
         ? '<span class="enter-chat-tag">进群聊 ↗</span>'
         : '<span class="enter-chat-tag sidebar-hint-tag">左侧栏打开</span>'
       const caretChar = isCollapsed ? '▸' : '▾'
       html += `<div class="group-header-a ${groupSelected}">`
-      html += `<button type="button" class="group-collapse-btn" data-toggle-group="${escapeHtml(section.id)}" aria-expanded="${isCollapsed ? 'false' : 'true'}" title="折叠 / 展开群成员">${caretChar}</button>`
+      if (section.bots.length) html += `<button type="button" class="group-collapse-btn" data-toggle-group="${escapeHtml(section.id)}" aria-expanded="${isCollapsed ? 'false' : 'true'}" title="折叠 / 展开群成员">${caretChar}</button>`
       html += `<button type="button" class="group-open-area" data-open-group="${escapeHtml(section.id)}" data-target-type="group" title="${openTitle}">`
       html += `<div class="group-open-left">`
       html += renderGroupStackedAvatarsHtml(section, state)
       html += `<div class="group-text-col">`
       html += `<div class="group-name-line">`
       html += `<span class="group-name">${escapeHtml(section.name)}</span>`
-      html += `<span class="group-count">${section.bots.length}</span>`
+      html += `<span class="group-count">${total}</span>`
       if (section.waitingCount > 0) {
         html += `<span class="mini-badge waiting"><span class="dot waiting"></span>${section.waitingCount} 等你</span>`
       }
@@ -314,7 +352,7 @@ export function renderSectionsHtml(sections, state) {
       html += `<span class="chev">▾</span>`
       html += `<span class="group-icon">${escapeHtml(section.icon)}</span>`
       html += `<span class="group-name">${escapeHtml(section.name)}</span>`
-      html += `<span class="group-count">${section.bots.length}</span>`
+      html += `<span class="group-count">${total}</span>`
       html += `</div>`
       html += `<div class="group-badges">`
       if (section.waitingCount > 0) {
@@ -326,6 +364,10 @@ export function renderSectionsHtml(sections, state) {
       html += `</div></div>`
     }
 
+    if (!section.bots.length) {
+      html += '</div>'
+      continue
+    }
     if (state.view === 'grid') {
       html += `<div class="bot-container bot-grid">`
       for (const bot of section.bots) {
@@ -347,6 +389,7 @@ export function renderSectionsHtml(sections, state) {
         html += `</div>`
         html += `<div class="card-name"><span>${escapeHtml(bot.name)}</span></div>`
         html += `<div class="card-meta">${escapeHtml(botStatusLabel(bot))}</div>`
+        html += renderMemberships(bot, state)
         html += `</div>`
       }
       html += `</div>`
@@ -367,6 +410,7 @@ export function renderSectionsHtml(sections, state) {
         }
         html += `</div>`
         html += `<div class="row-desc">${escapeHtml(bot.specialty || bot.agent)}</div>`
+        html += renderMemberships(bot, state)
         html += `</div>`
         html += `<div class="row-right">`
         html += `<span class="row-status-text"><span class="dot ${escapeHtml(bot.status)}"></span>${escapeHtml(botStatusLabel(bot))}</span>`
@@ -449,26 +493,29 @@ export function renderChatsDrawerHtml(state) {
 }
 
 export function renderManagerHtml(draftGroups, allBots, snapshot, avatarCache) {
-  const dbGroups = (snapshot?.groups || snapshot?.teams || []).filter((g) => g.source === 'db')
+  const dbGroups = membershipIndex(snapshot).groups.filter((g) => g.source === 'db')
   let html = ''
 
   if (dbGroups.length > 0) {
     html += `<div class="manager-section-label">Orca 已有群组（自动同步）</div>`
+    html += '<div class="manager-hint">进群聊后，在 Orca「群组设置」中添加 Bot，再点刷新核对成员。</div>'
     for (const g of dbGroups) {
       const names = (g.bots || []).map((b) => b.name).join('、') || '暂无成员'
+      const action = g.canOpenGroupChat && g.folderWorkspaceId
+        ? `<button type="button" class="enter-chat-tag" data-open-group="${escapeHtml(g.id)}" data-target-type="group" aria-label="进入「${escapeHtml(g.name)}」群聊" title="进入「${escapeHtml(g.name)}」后打开群组设置">进群聊 ↗</button>`
+        : '<span class="manager-source-tag">左侧栏打开</span>'
       html += `<div class="manager-readonly-card">`
-      html += `<div class="manager-readonly-head"><span>${escapeHtml(g.icon || '👥')} ${escapeHtml(g.name)}</span><span class="manager-source-tag">Orca 群组</span></div>`
-      html += `<div class="manager-readonly-members">成员：${escapeHtml(names)}</div>`
+      html += `<div class="manager-readonly-head"><span>${escapeHtml(g.icon || '👥')} ${escapeHtml(g.name)}</span>${action}</div>`
+      html += `<div class="manager-readonly-members">成员（${g.bots.length}）：${escapeHtml(names)}</div>`
       html += `</div>`
     }
   }
 
-  if (dbGroups.length > 0) {
-    html += `<div class="manager-section-label">自定义群组</div>`
-  }
+  html += '<div class="manager-section-label">自定义分组</div>'
+  html += '<div class="manager-hint">可把同一 Bot 放进多个分组。分组仅用于整理指挥台，Orca 群聊成员保持不变。</div>'
 
   if (!draftGroups.length) {
-    html += '<div class="empty-state" style="padding:12px;">还没有自定义群组，可在上方新建并分配 Bot。</div>'
+    html += '<div class="empty-state" style="padding:12px;">还没有自定义分组，可在上方新建并分配 Bot。</div>'
     return html
   }
 
@@ -481,9 +528,13 @@ export function renderManagerHtml(draftGroups, allBots, snapshot, avatarCache) {
     html += `</div>`
     html += `<div class="member-chips">`
     for (const bot of allBots) {
-      const assigned = group.botIds.includes(bot.id)
+      const scoped = JSON.stringify([bot.host, bot.id])
+      const collision = allBots.some((b) => b.id === bot.id && b.host !== bot.host)
+      const key = collision || group.botIds.includes(scoped) ? scoped : bot.id
+      const assigned = group.botIds.includes(key)
+      const label = collision ? `${bot.name} · ${bot.hostLabel || bot.host}` : bot.name
       const chipAvatar = renderAvatarInnerHtml(bot, snapshot, avatarCache, true)
-      html += `<button type="button" class="member-chip ${assigned ? 'assigned' : ''}" data-mgr-toggle-bot="${escapeHtml(group.id)}::${escapeHtml(bot.id)}">${chipAvatar}${escapeHtml(bot.name)}</button>`
+      html += `<button type="button" class="member-chip ${assigned ? 'assigned' : ''}" data-mgr-toggle-bot="${escapeHtml(key)}" aria-pressed="${assigned}">${chipAvatar}${escapeHtml(label)}</button>`
     }
     html += `</div>`
     html += `</div>`

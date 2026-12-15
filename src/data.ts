@@ -83,6 +83,13 @@ export interface DbBotGroupSidebarRow {
   latest: string | null
 }
 
+interface GroupMemberRef {
+  key: string
+  host?: string
+  remoteOnly?: boolean
+  idOnly?: boolean
+}
+
 export interface ParsedDbGroup {
   id: string
   rawId: string
@@ -92,6 +99,8 @@ export interface ParsedDbGroup {
   folder: string | null
   folderWorkspaceId: string | null
   memberKeys: string[]
+  /** Keep the host and the identity together. Older readers only supplied memberKeys. */
+  members?: GroupMemberRef[]
   memberSessions: BotGroupMemberSession[]
   latestPreview: string | null
   latestAuthor: string | null
@@ -468,14 +477,14 @@ export function parseDbBotGroups(
     const folderWorkspaceId =
       typeof rec.folderWorkspaceId === 'string' && rec.folderWorkspaceId.trim() ? rec.folderWorkspaceId.trim() : null
 
-    const memberKeys: string[] = []
+    const members: GroupMemberRef[] = []
     const memberSessions: BotGroupMemberSession[] = []
     const seenSessions = new Set<string>()
-    const collect = (arr: unknown, defaultHost?: string): void => {
+    const collect = (arr: unknown, defaultHost?: string, remoteOnly = false): void => {
       if (!Array.isArray(arr)) return
       for (const item of arr) {
         if (typeof item === 'string' && item.trim()) {
-          memberKeys.push(item.trim())
+          members.push({ key: item.trim(), host: defaultHost, remoteOnly })
         } else if (item && typeof item === 'object') {
           const m = item as Record<string, unknown>
           const botId = typeof m.botId === 'string' && m.botId.trim() ? m.botId.trim() : ''
@@ -484,14 +493,15 @@ export function parseDbBotGroups(
           const mHost =
             (typeof m.hostId === 'string' && m.hostId.trim()) ||
             (typeof m.host === 'string' && m.host.trim()) ||
+            (typeof m.on === 'string' && m.on.trim()) ||
+            (typeof m.environmentId === 'string' && m.environmentId.trim()) ||
             defaultHost
-          if (botId) memberKeys.push(botId)
-          if (id) memberKeys.push(id)
-          if (typeof m.name === 'string' && m.name.trim()) memberKeys.push(m.name.trim())
-          if (typeof m.bot === 'string' && m.bot.trim()) memberKeys.push(m.bot.trim())
           const targetBotId = botId || id
+          const key = targetBotId || (typeof m.name === 'string' && m.name.trim()) ||
+            (typeof m.bot === 'string' && m.bot.trim()) || (typeof m.botName === 'string' && m.botName.trim())
+          if (key) members.push({ key, host: mHost, remoteOnly, idOnly: !!targetBotId })
           if (targetBotId && sessionId) {
-            const dedupeKey = `${targetBotId}::${sessionId}`
+            const dedupeKey = JSON.stringify([mHost, targetBotId, sessionId])
             if (!seenSessions.has(dedupeKey)) {
               seenSessions.add(dedupeKey)
               const entry: BotGroupMemberSession = { botId: targetBotId, sessionId }
@@ -504,7 +514,7 @@ export function parseDbBotGroups(
     }
     collect(rec.members, host)
     collect(rec.botIds, host)
-    collect(rec.remoteMembers)
+    collect(rec.remoteMembers, undefined, true)
 
     const latest = sidebarByGroupId.get(rawId) ?? sidebarByGroupId.get(row.id)
     groups.push({
@@ -515,7 +525,8 @@ export function parseDbBotGroups(
       host,
       folder,
       folderWorkspaceId,
-      memberKeys: Array.from(new Set(memberKeys)),
+      memberKeys: Array.from(new Set(members.map((m) => m.key))),
+      members,
       memberSessions,
       latestPreview: latest?.text ?? null,
       latestAuthor: latest?.authorName ?? null,
@@ -564,7 +575,8 @@ const STATUS_PRIORITY: Record<BotStatus, number> = {
 export function inferBotStatus(
   bot: RawBotEntry,
   worktrees: readonly WorktreeRecord[],
-  liveSignals: readonly LiveAgentSignal[]
+  liveSignals: readonly LiveAgentSignal[],
+  roster: readonly RawBotEntry[] = []
 ): { status: BotStatus; unread: boolean; lastActivityAt: number | null; activeSessionTitle: string | null } {
   let unread = false
   let lastActivityAt: number | null = null
@@ -612,11 +624,12 @@ export function inferBotStatus(
   }
 
   if (!bot.paused) {
+    // A title alone cannot distinguish namesakes on different nodes.
+    const uniqueName = !roster.some((b) => b.name === bot.name && (b.host !== bot.host || b.id !== bot.id))
     for (const sig of liveSignals) {
       const matchedByWorkspace = Boolean(sig.workspaceId && botWorktreeIds.has(sig.workspaceId))
-      const matchedByTitle = Boolean(
-        sig.title && (sig.title === bot.name || sig.title.includes(bot.name))
-      )
+      const matchedByTitle = uniqueName && sig.title?.includes(bot.name) &&
+        !worktrees.some((w) => w.bot && w.worktreeId && w.worktreeId === sig.workspaceId)
       if (!matchedByWorkspace && !matchedByTitle) continue
       const st = mapAgentStateToBotStatus(sig.state)
       if (st && STATUS_PRIORITY[st] > STATUS_PRIORITY[inferred]) {
@@ -654,6 +667,31 @@ export function sortBots(bots: BotItem[]): BotItem[] {
   })
 }
 
+// Each roster item is shared by every group containing it. Deduplicate within
+// this group only. Never let a stale UUID fall back to a different namesake.
+function resolveGroupMembers(items: BotItem[], refs: GroupMemberRef[], id: string, name: string): BotItem[] {
+  const members = new Set<BotItem>()
+  for (const ref of refs) {
+    let candidates = ref.remoteOnly ? items.filter((b) => b.isRemote) : items
+    if (ref.host) {
+      const exact = candidates.filter((b) => b.host === ref.host)
+      candidates = exact.length || ref.host === 'local' ? exact :
+        candidates.filter((b) => b.isRemote && b.hostLabel === ref.host)
+    }
+    const matches = candidates.filter((b) => b.id === ref.key)
+    if (!matches.length && !ref.idOnly) {
+      matches.push(...candidates.filter((b) => b.name === ref.key || `bot:${b.name}` === ref.key))
+    }
+    if (matches.length === 1) members.add(matches[0])
+  }
+  for (const bot of members) {
+    bot.groupId ??= id
+    bot.groupIds.push(id)
+    bot.groupNames.push(name)
+  }
+  return sortBots([...members])
+}
+
 export function buildBotsSnapshot(params: {
   rawBots: readonly RawBotEntry[]
   localMetaById: ReadonlyMap<string, LocalBotMeta>
@@ -678,17 +716,18 @@ export function buildBotsSnapshot(params: {
     return (params.avatarAssets as Record<string, string>)[key]
   }
 
-  const items: BotItem[] = rawBots.map((raw) => {
-    const meta = localMetaById.get(raw.id) ?? (raw.host === 'local' ? localMetaByName.get(raw.name) : undefined)
+  const roster = new Map(rawBots.map((b) => [JSON.stringify([b.host, b.id]), b]))
+  const items: BotItem[] = [...roster.values()].map((raw) => {
+    const meta = raw.host === 'local' ? localMetaById.get(raw.id) ?? localMetaByName.get(raw.name) : undefined
     const avatar = meta?.avatar ?? null
     const agent = raw.agent !== 'unknown' ? raw.agent : meta?.agent ?? 'unknown'
     const { emoji, accentColor } = deriveBotVisual(raw.name, avatar, raw.specialty)
-    const { status, unread, lastActivityAt, activeSessionTitle } = inferBotStatus(raw, worktrees, liveSignals)
+    const { status, unread, lastActivityAt, activeSessionTitle } = inferBotStatus(raw, worktrees, liveSignals, rawBots)
     const isRemote = raw.host !== 'local'
     const hostUnreachable = isRemote && unreachableSet.has(raw.host)
     // Current CLI worktree summaries identify bots by name, not by bot UUID.
     // A name must be unique on the requested host before it can identify a Home.
-    const ambiguous = isRemote && rawBots.some((b) => b !== raw && b.host === raw.host && b.name === raw.name)
+    const ambiguous = isRemote && rawBots.some((b) => b.id !== raw.id && b.host === raw.host && b.name === raw.name)
     const folderWorkspaceId = hostUnreachable || ambiguous ? null : findBotHomeFolderWorkspaceId(raw, worktrees)
 
     let avatarKey: string | null = null
@@ -721,7 +760,8 @@ export function buildBotsSnapshot(params: {
       name: raw.name,
       shortName: deriveShortName(raw.name),
       agent,
-      avatar,
+      // Inline images travel once in avatarAssets, never inside each membership.
+      avatar: avatar?.startsWith('data:image/') ? null : avatar,
       avatarKey,
       avatarColor,
       emoji,
@@ -737,27 +777,25 @@ export function buildBotsSnapshot(params: {
       unread,
       lastActivityAt,
       groupId: null,
+      groupIds: [],
+      groupNames: [],
       folderWorkspaceId,
       hostUnreachable,
       ...(activeSessionTitle ? { activeSessionTitle } : {})
     }
   })
 
-  const assignedBotIds = new Set<string>()
   const groups: BotGroup[] = []
 
-  // 1. User-defined custom groups take priority so panel edits are authoritative.
+  // Custom sections are independent of one another and of Orca's shared rooms.
   for (const cg of customGroups) {
-    const members: BotItem[] = []
-    for (const bot of items) {
-      if (assignedBotIds.has(bot.id)) continue
-      if (cg.botIds.includes(bot.id) || cg.botIds.includes(bot.name)) {
-        bot.groupId = cg.id
-        assignedBotIds.add(bot.id)
-        members.push(bot)
-      }
-    }
-    sortBots(members)
+    // Older preferences use bare IDs. The manager qualifies an ID only if it
+    // occurs on multiple nodes, using the same (host, id) key as the roster.
+    const refs = cg.botIds.map((key) => {
+      const scoped = roster.get(key)
+      return scoped ? { key: scoped.id, host: scoped.host, idOnly: true } : { key }
+    })
+    const members = resolveGroupMembers(items, refs, cg.id, cg.name)
     groups.push({
       id: cg.id,
       name: cg.name,
@@ -770,19 +808,9 @@ export function buildBotsSnapshot(params: {
     })
   }
 
-  // 2. DB bot_groups for remaining bots.
   for (const dg of dbGroups) {
-    const members: BotItem[] = []
-    for (const bot of items) {
-      if (assignedBotIds.has(bot.id)) continue
-      if (dg.memberKeys.includes(bot.id) || dg.memberKeys.includes(bot.name) || dg.memberKeys.includes(`bot:${bot.name}`)) {
-        bot.groupId = dg.id
-        assignedBotIds.add(bot.id)
-        members.push(bot)
-      }
-    }
-    if (members.length === 0) continue
-    sortBots(members)
+    const refs = dg.members ?? dg.memberKeys.map((key) => ({ key }))
+    const members = resolveGroupMembers(items, refs, dg.id, dg.name)
     groups.push({
       id: dg.id,
       name: dg.name,
@@ -803,8 +831,7 @@ export function buildBotsSnapshot(params: {
     })
   }
 
-  // 3. Unassigned bots go into Solo Bots.
-  const soloBots = sortBots(items.filter((b) => !assignedBotIds.has(b.id)))
+  const soloBots = sortBots(items.filter((b) => !b.groupIds.length))
 
   // Host summary list
   const hostMap = new Map<string, HostNodeInfo>()

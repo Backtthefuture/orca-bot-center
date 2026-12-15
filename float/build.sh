@@ -29,6 +29,7 @@ cp "$ROOT_DIR/swift/Info.plist" "$CONTENTS_DIR/Info.plist"
 cp "$ROOT_DIR/web/index.html" "$WEB_DEST/index.html"
 cp "$ROOT_DIR/web/styles.css" "$WEB_DEST/styles.css"
 cp "$ROOT_DIR/web/core.mjs" "$WEB_DEST/core.mjs"
+cp "$ROOT_DIR/web/membership.mjs" "$WEB_DEST/membership.mjs"
 cp "$ROOT_DIR/web/app.js" "$WEB_DEST/app.js"
 
 # 3. Generate native macOS AppIcon.icns (Deep Sea Night badge) if iconutil is available

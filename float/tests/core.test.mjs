@@ -14,6 +14,7 @@ import {
   computeMiniWindowHeight,
   createInitialState,
   cycleThemePref,
+  getAllBots,
   getGroups,
   getMiniItems,
   getNodeSummary,
@@ -201,6 +202,73 @@ test('quick search matches group names, member names, remote host IPs, and sessi
 
   const bySession = searchTargets(SAMPLE_SNAPSHOT, '首页改版')
   assert.equal(bySession[0].title, 'Demo开发')
+})
+
+test('three room memberships survive JSON copies while waiting, mini, standalone, summary and search deduplicate', () => {
+  const [waiting, design] = SAMPLE_SNAPSHOT.groups[0].bots
+  const working = SAMPLE_SNAPSHOT.soloBots[1]
+  const groups = ['甲组', '乙组', '丙组'].map((name, i) => ({
+    id: `db:room-${i}`, name, source: 'db', host: 'local', folderWorkspaceId: `room-${i}`,
+    bots: [{ ...waiting }, { ...working }, ...(i === 0 ? [design, waiting] : [])]
+  }))
+  const solo = { ...design, id: 'other', name: '独立成员' }
+  const snapshot = {
+    groups, soloBots: [waiting, working, solo],
+    counts: { all: 10, working: 3, waiting: 3 }
+  }
+  assert.deepEqual(getGroups(snapshot).map((g) => g.bots.length).sort(), [2, 2, 3])
+  assert.equal(getAllBots(snapshot).length, 4)
+  assert.deepEqual(getWaitingBots(snapshot).map((b) => b.id), [waiting.id])
+  assert.deepEqual(getOtherBots(snapshot).map((b) => b.id), ['other'])
+  const summary = getNodeSummary(snapshot)
+  assert.deepEqual([summary.totalBots, summary.workingCount, summary.waitingCount], [4, 1, 1])
+  const mini = getMiniItems(snapshot, waiting.folderWorkspaceId)
+  assert.equal(mini.filter((item) => item.kind === 'bot').length, 4)
+  assert.equal(mini.filter((item) => item.active).length, 1)
+  assert.equal(mini.filter((item) => item.kind === 'group').length, 3)
+  for (const query of [...groups.map((g) => g.name), waiting.name, '组', '']) {
+    const matches = searchTargets(snapshot, query).filter((r) => r.kind === 'bot' && r.bot.id === waiting.id)
+    assert.equal(matches.length, 1)
+    for (const group of groups) assert.ok(matches[0].subtitle.includes(group.name))
+  }
+  for (const group of getGroups(snapshot)) {
+    assert.equal(buildOpenGroupRequest(group).payload.folderWorkspaceId, group.folderWorkspaceId)
+    assert.deepEqual(buildOpenBotRequest(group.bots[0]), buildOpenBotRequest(waiting))
+    assert.deepEqual(buildOpenBotRequest(group.bots[1]), buildOpenBotRequest(working))
+  }
+})
+
+test('compact membership arrays and explicit member IDs work independently and keep identical IDs on other hosts separate', () => {
+  const example = SAMPLE_SNAPSHOT.groups[0].bots[0]
+  const a = { ...example, groupIds: ['db:one', 'db:two'], groupNames: ['分组一', '分组二'] }
+  const b = { ...example, host: 'peer', isRemote: true, folderWorkspaceId: 'peer-home' }
+  const snapshot = {
+    groups: [{ id: 'db:one', name: '分组一', bots: [] }, { id: 'db:two', name: '分组二' },
+      { id: 'db:three', name: '分组三', botIds: ['linked'] }],
+    soloBots: [a, b, { ...example, id: 'linked' }]
+  }
+  assert.equal(getAllBots(snapshot).length, 3)
+  assert.equal(getNodeSummary(snapshot).waitingCount, 3)
+  assert.deepEqual(getGroups(snapshot).flatMap((g) => g.bots).map((x) => x.host), ['local', 'local', 'local'])
+  const found = searchTargets(snapshot, '分组二').filter((r) => r.kind === 'bot')
+  assert.equal(found.length, 1)
+  assert.equal(found[0].bot.host, 'local')
+  assert.ok(found[0].subtitle.includes('分组一'))
+  assert.equal(searchTargets(snapshot, '分组三').find((r) => r.kind === 'bot').bot.id, 'linked')
+})
+
+test('groupNames can extend one legacy membership but do not guess between same-named rooms', () => {
+  const bot = { ...SAMPLE_SNAPSHOT.groups[0].bots[0], groupId: 'db:1', groupNames: ['甲组', '乙组', '重名'] }
+  const snapshot = {
+    groups: ['甲组', '乙组', '重名', '重名'].map((name, i) => ({
+      id: `db:${i + 1}`, name, bots: i ? [] : [bot]
+    })),
+    soloBots: [bot]
+  }
+  assert.deepEqual(getGroups(snapshot).filter((g) => g.bots.length).map((g) => g.id).sort(), ['db:1', 'db:2'])
+  assert.equal(getAllBots(snapshot).length, 1)
+  assert.equal(getOtherBots(snapshot).length, 0)
+  assert.equal(searchTargets(snapshot, '乙组').filter((r) => r.kind === 'bot').length, 1)
 })
 
 test('jump request builders enforce strict group routing, local/remote isolation, and offline refusal', () => {

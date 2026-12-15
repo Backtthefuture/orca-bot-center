@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process'
 import { access, readdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { extname, isAbsolute, join } from 'node:path'
-import { promisify } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { resolveFloatAppPath, startLocalBridge, type LocalBridgeHandle } from './bridge'
 import { isCliUnavailable, resolveOrcaCli } from './cli'
@@ -571,7 +571,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
 
       const mascotIds: string[] = []
       for (const raw of rawBots) {
-        const meta = localMeta.byId.get(raw.id) ?? (raw.host === 'local' ? localMeta.byName.get(raw.name) : undefined)
+        if (raw.host !== 'local') continue
+        const meta = localMeta.byId.get(raw.id) ?? localMeta.byName.get(raw.name)
         const mascotId = parseMascotId(meta?.avatar)
         if (mascotId) mascotIds.push(mascotId)
       }
@@ -657,7 +658,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       const bots = snapshotBots(snapshot)
       let changed = false
       for (const bot of bots) {
-        const next = inferBotStatus(bot, lastWorktrees, signals)
+        const next = inferBotStatus(bot, lastWorktrees, signals, bots)
         if (next.status !== bot.status || next.unread !== bot.unread ||
           next.activeSessionTitle !== (bot.activeSessionTitle ?? null) || next.lastActivityAt !== bot.lastActivityAt) {
           Object.assign(bot, next)
@@ -667,7 +668,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       if (!changed) return
       snapshot.counts = countStatuses(bots)
       sortBots(snapshot.soloBots)
-      for (const group of snapshot.groups) group.counts = countStatuses(sortBots(group.bots))
+      for (const group of snapshot.groups) {
+        group.counts = countStatuses(sortBots(group.bots))
+        group.botIds = group.bots.map((bot) => bot.id)
+      }
       broadcastSnapshot(snapshot)
       await syncStatusBar(snapshot)
     }, 1000)
@@ -706,7 +710,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   }
 
   function snapshotBots(snapshot: BotsSnapshot | null): BotItem[] {
-    return snapshot ? [...snapshot.soloBots, ...snapshot.groups.flatMap((g) => g.bots)] : []
+    // buildBotsSnapshot shares one object per (host, id) across the in-memory
+    // groups. Update it just once and don't treat another membership as a
+    // second click target. Distinct namesakes still fail the identity check.
+    return snapshot ? [...new Set([...snapshot.soloBots, ...snapshot.groups.flatMap((g) => g.bots)])] : []
   }
 
   function missingIdentity(host: string, name: string, targetType: 'bot' | 'chat'): OpenChatOutput {
@@ -1015,7 +1022,10 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     }
 
     const snapshot = cachedSnapshot ?? (await computeSnapshot(false))
-    const groups = snapshot.groups.filter((g) => g.id === rawGroupId || g.groupId === rawGroupId)
+    // The explicit section ID takes precedence over legacy bare room IDs.
+    // A custom section matching a bare room ID must never open that room.
+    let groups = snapshot.groups.filter((g) => g.id === rawGroupId)
+    if (!groups.length) groups = snapshot.groups.filter((g) => g.groupId === rawGroupId)
     const matchedGroup: BotGroup | undefined = groups.length === 1 ? groups[0] : undefined
     const groupName = matchedGroup?.name || rawGroupId
     const workspaceSelector = normalizeFolderWorkspaceSelector(matchedGroup?.folderWorkspaceId)
@@ -1123,8 +1133,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     orca.panels.handle('bots.saveCustomGroups', async (input) => {
       const normalized: CustomGroupConfig[] = normalizeCustomGroups(input?.groups)
       await orca.storage.set(STORAGE_CUSTOM_GROUPS, normalized as unknown as JsonValue)
+      // A refresh already in flight may have read the old preferences.
+      // Only confirm a save from a fresh read of our own storage.
+      if (inFlightSnapshot) await inFlightSnapshot
       const snapshot = await refreshAndBroadcast(true)
-      return { ok: true, snapshot }
+      // A failed read also produces an empty list in a best-effort snapshot.
+      // Confirm even a request to clear all custom groups against the store.
+      const stored = await orca.storage.get(STORAGE_CUSTOM_GROUPS)
+      return { ok: isDeepStrictEqual(stored, normalized) && isDeepStrictEqual(snapshot.customGroups, normalized), snapshot }
     })
   )
 

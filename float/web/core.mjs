@@ -1,6 +1,9 @@
 // Pure UI state, categorization, filtering, and jump payload logic for Bot 指挥台 v1.3 常驻小窗.
 // Shared between WKWebView (web/app.js) and Node unit tests (tests/core.test.mjs).
 
+import { botKey, membershipIndex } from './membership.mjs'
+export { botKey }
+
 export const STATUS_LABELS = {
   waiting: '待确认',
   working: '工作中',
@@ -151,10 +154,6 @@ export function isBotActive(bot, activeWorkspaceId) {
   return Boolean(active && target && active === target)
 }
 
-export function botKey(bot) {
-  return `${bot?.host || 'local'}::${bot?.id || bot?.name || ''}`
-}
-
 export function resolveAvatarUrl(bot, snapshot, avatarCache = {}) {
   if (!bot) return null
   if (typeof bot.avatarUrl === 'string' && bot.avatarUrl.startsWith('data:image/')) {
@@ -174,24 +173,8 @@ export function resolveAvatarUrl(bot, snapshot, avatarCache = {}) {
 }
 
 export function getAllBots(snapshot) {
-  if (!snapshot) return []
-  const out = []
-  const seen = new Set()
-  for (const group of snapshot.groups || []) {
-    for (const bot of group.bots || []) {
-      const key = botKey(bot)
-      if (seen.has(key)) continue
-      seen.add(key)
-      out.push({ ...bot, _groupName: group.name, _groupId: group.id })
-    }
-  }
-  for (const bot of snapshot.soloBots || []) {
-    const key = botKey(bot)
-    if (seen.has(key)) continue
-    seen.add(key)
-    out.push({ ...bot, _groupName: null, _groupId: null })
-  }
-  return out
+  // Callers may sort the result without changing the cached index.
+  return [...membershipIndex(snapshot).bots]
 }
 
 export function sortBotsForDisplay(bots) {
@@ -216,7 +199,7 @@ export function getWaitingBots(snapshot) {
 }
 
 export function getGroups(snapshot) {
-  const groups = Array.isArray(snapshot?.groups) ? snapshot.groups : []
+  const { groups } = membershipIndex(snapshot)
   return [...groups].sort((a, b) => {
     const aDb = a.source === 'db' ? 1 : 0
     const bDb = b.source === 'db' ? 1 : 0
@@ -226,8 +209,7 @@ export function getGroups(snapshot) {
 }
 
 export function getOtherBots(snapshot) {
-  const solo = Array.isArray(snapshot?.soloBots) ? snapshot.soloBots : []
-  return sortBotsForDisplay(solo.filter((b) => b.status !== 'waiting'))
+  return sortBotsForDisplay(membershipIndex(snapshot).soloBots.filter((b) => b.status !== 'waiting'))
 }
 
 export function getMiniItems(snapshot, activeWorkspaceId = null, maxBots = 10) {
@@ -301,9 +283,10 @@ export function getNodeSummary(snapshot) {
     }
   }
 
-  const waitingCount = snapshot?.counts?.waiting ?? getWaitingBots(snapshot).length
-  const workingCount = snapshot?.counts?.working ?? 0
-  const totalBots = snapshot?.counts?.all ?? getAllBots(snapshot).length
+  const { bots } = membershipIndex(snapshot)
+  const waitingCount = bots.filter((b) => b.status === 'waiting').length
+  const workingCount = bots.filter((b) => b.status === 'working').length
+  const totalBots = bots.length
 
   return {
     onlineHosts,
@@ -335,8 +318,8 @@ export function botSubtitle(bot, options = {}) {
   const parts = []
   if (options.showWaitingContext && bot.activeSessionTitle) {
     parts.push(bot.activeSessionTitle)
-  } else if (options.showGroupName && bot._groupName) {
-    parts.push(bot._groupName)
+  } else if (options.showGroupName && bot.groupNames?.length) {
+    parts.push(bot.groupNames.join('、'))
   }
   if (bot.isRemote) {
     parts.push(`远端 · ${bot.hostLabel || bot.host}`)
@@ -374,7 +357,8 @@ export function searchTargets(snapshot, rawQuery) {
 
   for (const bot of getAllBots(snapshot)) {
     const nodeTokens = bot.isRemote ? `远端 remote ${bot.hostLabel || bot.host}` : '本机 local'
-    const haystack = `${bot.name} ${bot._groupName || ''} ${nodeTokens} ${bot.specialty || ''} ${bot.activeSessionTitle || ''}`.toLowerCase()
+    const memberships = bot.groupNames.join('、')
+    const haystack = `${bot.name} ${memberships} ${nodeTokens} ${bot.specialty || ''} ${bot.activeSessionTitle || ''}`.toLowerCase()
     if (!query || haystack.includes(query)) {
       const nameLower = String(bot.name || '').toLowerCase()
       const statusBoost = (STATUS_PRIORITY[bot.status] ?? 0) * 6
@@ -382,7 +366,7 @@ export function searchTargets(snapshot, rawQuery) {
         ? (nameLower === query ? 105 : nameLower.startsWith(query) ? 90 : nameLower.includes(query) ? 75 : 40) + statusBoost
         : 50 + statusBoost + (bot.isRemote ? 0 : 3)
       const subParts = []
-      if (bot._groupName) subParts.push(bot._groupName)
+      if (memberships) subParts.push(memberships)
       subParts.push(bot.isRemote ? `远端 · ${bot.hostLabel || bot.host}` : '本机')
       if (bot.activeSessionTitle) subParts.push(bot.activeSessionTitle)
       results.push({

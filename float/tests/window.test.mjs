@@ -23,6 +23,7 @@ for (const [scenario, description] of Object.entries({
   float: 'expanded launch overrides saved mini mode and the rightmost × saves preferences and exits',
   mini: 'mini strip × below search saves preferences without overwriting the full panel size',
   expand: 'SSE expand replaces the mini strip with the full panel and a working ×',
+  shared: 'WKWebView syncs busy, focus and rollback across both rooms and the waiting card without remounting avatars',
   reopen: 'Launch Services reopen expands the same panel while disconnected',
   shortcut: 'SSE expand dismisses mini quick search and ⌘W closes the window'
 })) {

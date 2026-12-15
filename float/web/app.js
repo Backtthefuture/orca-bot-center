@@ -135,7 +135,7 @@ function syncOpenIndicators() {
     const key = openBot ? `bot::${openBot}` : `group::${openGroup}`
     const busy = state.busyTargetKey === key
     const active = !!selected && selected === workspaceId
-    const row = button.closest('.grp') || button
+    const row = openGroup ? button.closest('.grp') || button : button
     if (row.classList.contains('active') === active && row.classList.contains('busy') === busy) continue
     row.classList.toggle('active', active)
     row.classList.toggle('busy', busy)
@@ -188,7 +188,7 @@ function renderBotRow(bot, options = {}) {
       ? '等待你的回应'
       : ''
 
-  return `<button type="button" class="item ${cardCls} ${active ? 'active' : ''} ${busy ? 'busy' : ''}" data-open-bot="${escapeHtml(key)}" ${targetAttributes(bot, busy)} title="${escapeHtml(bot.name)}${bot.isRemote ? ` · 远端 ${bot.hostLabel || bot.host}` : ' · 本机'} · ${escapeHtml(label)}">
+  return `<button type="button" class="item ${cardCls} ${active ? 'active' : ''} ${busy ? 'busy' : ''}" data-open-bot="${escapeHtml(key)}" ${targetAttributes(bot, busy)} title="${escapeHtml(bot.name)}${bot.isRemote ? ` · 远端 ${escapeHtml(bot.hostLabel || bot.host)}` : ' · 本机'} · ${escapeHtml(label)}">
     ${renderBotAvatar(bot, false)}
     <span class="item-body">
       <span class="line" style="gap:5px">
@@ -219,10 +219,10 @@ function renderGroupBlock(group) {
 
   return `<div class="grp-wrap">
     <div class="grp ${active ? 'active' : ''} ${busy ? 'busy' : ''} ${isCustom ? 'custom' : ''}">
-      <button type="button" class="grp-fold" data-toggle-group="${escapeHtml(group.id)}" aria-label="${collapsed ? '展开群成员' : '折叠群成员'}" title="${collapsed ? '展开成员列表' : '收起成员列表'}">
+      <button type="button" class="grp-fold" data-toggle-group="${escapeHtml(group.id)}" aria-expanded="${!collapsed}" aria-label="${collapsed ? '展开群成员' : '折叠群成员'}" title="${collapsed ? '展开成员列表' : '收起成员列表'}">
         ${ic(collapsed ? 'right' : 'down', 'sm')}
       </button>
-      <button type="button" class="grp-main" data-open-group="${escapeHtml(group.id)}" ${targetAttributes(group, busy)} title="${isCustom ? '自定义分组（无共享群聊）' : `点击进入「${escapeHtml(group.name)}」真实群聊`}">
+      <button type="button" class="grp-main" data-open-group="${escapeHtml(group.id)}" ${targetAttributes(group, busy)} title="${isCustom ? '自定义分组（无共享群聊）' : `进入「${escapeHtml(group.name)}」群聊，可在「群组设置」中添加 Bot`}">
         ${renderGroupAvatar()}
         <span class="item-body">
           <span class="line" style="gap:0">
@@ -272,12 +272,11 @@ function renderNodesPopover(summary) {
   </div>`
 }
 
-function renderSearchOverlay() {
-  if (!state.searchOpen) return ''
+function renderSearchRows() {
   const matches = searchTargets(state.snapshot, state.searchQuery)
   if (state.searchIndex >= matches.length) state.searchIndex = Math.max(0, matches.length - 1)
 
-  const rowsHtml = matches.length === 0
+  return matches.length === 0
     ? `<div class="search-empty">没有找到匹配项<br><span class="sub">试试输入 Bot 名称、群组名或节点名</span></div>`
     : matches.map((m, idx) => {
         const selected = idx === state.searchIndex
@@ -286,7 +285,7 @@ function renderSearchOverlay() {
           ${avatar}
           <span class="item-body">
             <span class="item-name trim">${escapeHtml(m.title)}</span>
-            <span class="item-sub trim">${escapeHtml(m.subtitle)}</span>
+            <span class="item-sub ${m.bot?.groupNames?.length > 1 ? 'memberships' : 'trim'}" title="${escapeHtml(m.subtitle)}">${escapeHtml(m.subtitle)}</span>
           </span>
           <span class="item-status ${m.tone}">
             ${m.kind === 'bot' ? '<i class="dot"></i>' : ''}
@@ -294,7 +293,10 @@ function renderSearchOverlay() {
           </span>
         </button>`
       }).join('')
+}
 
+function renderSearchOverlay() {
+  if (!state.searchOpen) return ''
   return `<div class="search-overlay" id="searchBackdrop">
     <div class="search-dialog" role="dialog" aria-label="快速查找 Bot 与群聊">
       <div class="search-head">
@@ -311,7 +313,7 @@ function renderSearchOverlay() {
           <span>Esc 关闭</span>
         </div>
       </div>
-      <div class="search-results" id="searchResults">${rowsHtml}</div>
+      <div class="search-results" id="searchResults">${renderSearchRows()}</div>
     </div>
   </div>`
 }
@@ -366,10 +368,14 @@ function renderFloatMode() {
 
     // 2. 群组管理区（术语严格叫「群组管理」）
     if (groups.length > 0) {
+      const customCount = groups.filter((g) => g.source === 'custom').length
       bodyHtml += `<div class="sectitle between">
         <span>群组管理</span>
-        <span class="sub">${groups.length} 个群聊</span>
+        <span class="sub">${groups.length - customCount} 个群聊${customCount ? ` · ${customCount} 个自定义组` : ''}</span>
       </div>`
+      if (groups.length > customCount) {
+        bodyHtml += '<div class="group-help">进群聊后，在「群组设置」中添加 Bot，再点刷新。</div>'
+      }
       bodyHtml += groups.map((g) => renderGroupBlock(g)).join('')
     }
 
@@ -508,27 +514,7 @@ function render(preserveScroll = true) {
 function renderSearchResultsOnly() {
   const container = document.getElementById('searchResults')
   if (!container) return
-  const matches = searchTargets(state.snapshot, state.searchQuery)
-  if (state.searchIndex >= matches.length) state.searchIndex = Math.max(0, matches.length - 1)
-  if (matches.length === 0) {
-    container.innerHTML = `<div class="search-empty">没有找到匹配项<br><span class="sub">试试输入 Bot 名称、群组名或节点名</span></div>`
-    return
-  }
-  container.innerHTML = matches.map((m, idx) => {
-    const selected = idx === state.searchIndex
-    const avatar = m.kind === 'group' ? renderGroupAvatar() : renderBotAvatar(m.bot, false)
-    return `<button type="button" class="search-row ${selected ? 'selected' : ''}" data-search-pick="${idx}">
-      ${avatar}
-      <span class="item-body">
-        <span class="item-name trim">${escapeHtml(m.title)}</span>
-        <span class="item-sub trim">${escapeHtml(m.subtitle)}</span>
-      </span>
-      <span class="item-status ${m.tone}">
-        ${m.kind === 'bot' ? '<i class="dot"></i>' : ''}
-        <span>${escapeHtml(m.badge)}</span>
-      </span>
-    </button>`
-  }).join('')
+  container.innerHTML = renderSearchRows()
   const selectedEl = container.querySelector('.search-row.selected')
   if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' })
 }

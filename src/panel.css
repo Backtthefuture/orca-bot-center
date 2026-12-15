@@ -437,6 +437,7 @@ body {
 }
 
 .manager-source-tag {
+  flex-shrink: 0;
   font-size: 9.5px;
   padding: 1px 5px;
   border-radius: 999px;
@@ -444,9 +445,14 @@ body {
   color: var(--bcc-muted);
 }
 
-.manager-readonly-members {
+.manager-readonly-head .enter-chat-tag {
+  cursor: pointer;
+}
+
+.manager-hint, .manager-readonly-members {
   font-size: 10.5px;
   color: var(--bcc-muted);
+  line-height: 1.5;
 }
 
 .member-chip.assigned {
@@ -711,6 +717,7 @@ body {
 }
 
 .group-header-a.selected .enter-chat-tag,
+.manager-readonly-head .enter-chat-tag:hover,
 .group-open-area:hover .enter-chat-tag {
   background: var(--bcc-group-accent);
   color: #ffffff;
@@ -839,6 +846,13 @@ body {
 .card-meta {
   font-size: 9.5px;
   color: var(--bcc-muted);
+}
+
+.bot-memberships {
+  color: var(--bcc-muted);
+  font-size: 10px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .remote-tag {

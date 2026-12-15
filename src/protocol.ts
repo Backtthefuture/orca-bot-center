@@ -35,7 +35,11 @@ export interface BotItem {
   status: BotStatus
   unread: boolean
   lastActivityAt: number | null
+  /** First membership for older clients only. Never use it to route a group chat. */
   groupId: string | null
+  /** Parallel arrays of all section IDs and titles, including custom groups. */
+  groupIds: string[]
+  groupNames: string[]
   /** Bare ID of the unique botHome folder, never an arbitrary child workspace. */
   folderWorkspaceId?: string | null
   hostUnreachable?: boolean

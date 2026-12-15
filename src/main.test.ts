@@ -17,6 +17,8 @@ import {
   type WorktreeRecord
 } from './data'
 import { activateWithDeps, deactivate, readLocalIdentities, type WorkerDeps } from './main'
+import { createInitialPanelState, getAllBotsFromSnapshot, getVisibleSections } from './panel-core.js'
+import { getGroups, getMiniItems, getNodeSummary, getOtherBots, searchTargets } from '../float/web/core.mjs'
 
 const pairedHost = '192.0.2.42'
 const pairedBot = { id: 'bot-b', name: '示例阅读助手', server: { name: pairedHost, on: pairedHost } }
@@ -510,14 +512,167 @@ test('rechecks a rejected remote Home and repairs the cached folder without foll
   await worker.deactivate()
 })
 
-test('coalesces Bot agent events into a local status check without fetching a roster or avatars', async () => {
+test('shared local and remote cards open cached Homes while each group opens only its own folder', async () => {
+  const calls: string[][] = []
+  const dbGroups = parseDbBotGroups(['a', 'b', 'c'].map((id) => ({
+    id, record: JSON.stringify({
+      name: `Team ${id}`, folderWorkspaceId: `room-${id}`,
+      members: [{ botId: localBot.id, sessionId: `bot-group-member-${id}` }],
+      remoteMembers: [{ botId: pairedBot.id, hostId: pairedHost }]
+    })
+  })))
+  const worker = await mountRoutingWorker(async (args) => {
+    calls.push(args)
+    const remote = args.includes('--environment')
+    if (args[1] === 'list') return cliJson({ bots: remote ? [nativeBot] : [localBot, pairedBot] })
+    return cliJson({ worktrees: [remote ? pairedHome : localHome] })
+  }, { readDbBotGroups: async () => dbGroups })
+  try {
+    const snap = await worker.request('bots.snapshot', { force: true })
+    assert.equal(snap.groups.length, 3)
+    assert.equal(snap.counts.all, 2)
+    assert.equal(snap.soloBots.length, 0)
+    calls.length = 0
+    const targets = []
+    for (const group of snap.groups) {
+      assert.equal(group.bots.length, 2)
+      const room = await worker.request('bots.openGroupChat', {
+        targetType: 'group', groupId: group.id, folderWorkspaceId: group.folderWorkspaceId!
+      })
+      assert.equal(room.workspaceId, `folder:room-${group.groupId}`)
+      targets.push({ workspaceId: room.workspaceId })
+      for (const member of group.bots) {
+        const result = await worker.request('bots.openChat', {
+          targetType: 'bot', botName: member.name, botId: member.id, host: member.host,
+          ...(member.isRemote ? { folderWorkspaceId: member.folderWorkspaceId! } : {})
+        })
+        assert.equal(result.workspaceId, member.isRemote ? 'folder:paired-home' : 'folder:here')
+        targets.push({ workspaceId: result.workspaceId })
+      }
+    }
+    assert.equal((await worker.request('bots.openGroupChat', {
+      groupId: 'db:a', folderWorkspaceId: 'room-b'
+    })).code, 'missing_workspace_id')
+    assert.equal((await worker.request('bots.openGroupChat', {
+      groupId: 'db:a', folderWorkspaceId: 'here'
+    })).code, 'missing_workspace_id')
+    assert.deepEqual(worker.host.callsOf('workspace.open'), targets)
+    assert.deepEqual(calls, [])
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    assert.deepEqual(calls, scopedReads)
+    assert.deepEqual(worker.host.callsOf('workspace.open'), targets)
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('both clients follow native joins, duplicate records, restarts and removals without editing either room', async () => {
+  // Simulate the records returned by Orca after an edit. The plugin only reads
+  // them. Re-mount the worker against the same records to test cold starts.
+  let second: string[] = []
+  const mount = () => mountRoutingWorker(async (args) => {
+    assert.ok(args[1] === 'list' || args[1] === 'ps')
+    return cliJson(args[1] === 'list' ? { bots: [localBot] } : { worktrees: [localHome] })
+  }, {
+    readDbBotGroups: async () => parseDbBotGroups([
+      { id: 'one', record: JSON.stringify({ name: '甲组', folderWorkspaceId: 'room-one', members: [localBot.id] }) },
+      { id: 'two', record: JSON.stringify({ name: '乙组', folderWorkspaceId: 'room-two', members: second }) }
+    ])
+  })
+  let worker = await mount()
+  try {
+    for (const step of ['initial', 'join', 'duplicate', 'restart', 'remove', 'restart']) {
+      if (step === 'join' || step === 'duplicate') second.push(localBot.id)
+      if (step === 'remove') second = []
+      if (step === 'restart') {
+        assert.deepEqual(worker.host.callsOf('storage.set'), [])
+        await worker.deactivate()
+        worker = await mount()
+      }
+      const snap = await worker.request('bots.snapshot', { force: true })
+      const copy = JSON.parse(JSON.stringify(snap))
+      const linked = Number(second.length > 0)
+      const sizes = [1, linked]
+      assert.deepEqual(snap.groups.map((g) => g.counts.all), sizes)
+      assert.deepEqual(snap.groups[0].bots[0].groupIds, linked ? ['db:one', 'db:two'] : ['db:one'])
+      assert.equal(snap.counts.all, 1)
+      assert.equal(snap.soloBots.length, 0)
+      assert.equal(getAllBotsFromSnapshot(copy).length, 1)
+      assert.deepEqual(getVisibleSections(copy, createInitialPanelState()).map((g) => g.bots.length), sizes)
+      assert.deepEqual(getGroups(copy).map((g) => g.bots.length), sizes)
+      assert.equal(getNodeSummary(copy).totalBots, 1)
+      assert.equal(getOtherBots(copy).length, 0)
+      assert.equal(getMiniItems(copy).filter((item) => item.kind === 'bot').length, 1)
+      for (const search of ['甲组', '乙组', localBot.name]) {
+        const expected = search === '乙组' ? linked : 1
+        const sections = getVisibleSections(copy, { ...createInitialPanelState(), search })
+        assert.equal(sections.flatMap((g) => g.bots).length, expected)
+        const hits = searchTargets(copy, search).filter((hit) => hit.kind === 'bot')
+        assert.equal(hits.length, expected)
+        if (expected) assert.equal(hits[0].subtitle.includes('乙组'), !!linked)
+      }
+      for (const group of snap.groups) {
+        const open = await worker.request('bots.openGroupChat', { targetType: 'group', groupId: group.id })
+        assert.equal(open.workspaceId, `folder:${group.folderWorkspaceId}`)
+        if (group.bots.length) assert.equal((await worker.request('bots.openChat', localInput)).workspaceId, 'folder:here')
+      }
+      worker.host.respond('workspace.open', { opened: false })
+      const failed = await worker.request('bots.openGroupChat', { targetType: 'group', groupId: 'db:two' })
+      assert.equal(failed.code, 'workspace_open_failed')
+      assert.deepEqual(worker.host.callsOf('workspace.open').at(-1), { workspaceId: 'folder:room-two' })
+      worker.host.respond('workspace.open', { opened: true })
+      assert.deepEqual(worker.host.callsOf('storage.set'), [])
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('custom saves confirm the readback, keep other rooms, and report a silently rejected change', async () => {
+  const worker = await mountRoutingWorker(async (args) =>
+    cliJson(args[1] === 'list' ? { bots: [localBot] } : { worktrees: [localHome] }), {
+    readDbBotGroups: async () => parseDbBotGroups([
+      { id: 'native', record: JSON.stringify({ name: '原生群', members: [localBot.id] }) }
+    ])
+  })
+  const first = { id: 'one', name: '收藏', icon: '👥', botIds: [localBot.id] }
+  const second = { id: 'two', name: '常用', icon: '👥' }
+  try {
+    for (const botIds of [[], [localBot.id], [localBot.id, localBot.id], []]) {
+      const reply = await worker.request('bots.saveCustomGroups', { groups: [first, { ...second, botIds }] })
+      assert.equal(reply.ok, true)
+      assert.deepEqual(reply.snapshot.groups.map((g) => g.botIds), [[localBot.id], [...new Set(botIds)], [localBot.id]])
+      assert.equal(reply.snapshot.counts.all, 1)
+      assert.equal(reply.snapshot.soloBots.length, 0)
+      assert.deepEqual(worker.host.data().storage.customGroups, reply.snapshot.customGroups)
+    }
+    worker.host.respond('storage.set', { ok: true }) // Receipt without persistence.
+    const failed = await worker.request('bots.saveCustomGroups', {
+      groups: [first, { ...second, botIds: [localBot.id] }]
+    })
+    assert.equal(failed.ok, false)
+    assert.deepEqual(failed.snapshot.groups.map((g) => g.botIds), [[localBot.id], [], [localBot.id]])
+    worker.host.respond('storage.get', { value: null })
+    assert.equal((await worker.request('bots.saveCustomGroups', { groups: [] })).ok, false)
+    assert.deepEqual(Object.keys(worker.host.data().storage), ['customGroups'])
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('coalesces Bot events once, updating every group but counting a shared Bot just once', async () => {
   const calls: string[][] = []
   let avatarReads = 0
   const worker = await mountRoutingWorker(async (args) => {
     calls.push(args)
     if (args[1] === 'list') return cliJson({ bots: [localBot] })
     return cliJson({ worktrees: [localHome] })
-  }, { readMascotAssets: async () => { avatarReads++; return new Map() } })
+  }, {
+    readMascotAssets: async () => { avatarReads++; return new Map() },
+    readDbBotGroups: async () => parseDbBotGroups(['alpha', 'beta'].map((id) => ({
+      id, record: JSON.stringify({ members: [localBot.id] })
+    })))
+  })
   await worker.request('bots.snapshot', { force: true })
   calls.length = 0
   for (let i = 0; i < 6; i++) {
@@ -528,7 +683,11 @@ test('coalesces Bot agent events into a local status check without fetching a ro
   await new Promise((resolve) => setTimeout(resolve, 1090))
   assert.deepEqual(calls, [['worktree', 'ps', '--json']])
   assert.equal(avatarReads, 1)
-  assert.equal((await worker.request('bots.snapshot', { force: false })).counts.waiting, 1)
+  const snapshot = await worker.request('bots.snapshot', { force: false })
+  assert.equal(snapshot.counts.waiting, 1)
+  assert.equal(snapshot.counts.all, 1)
+  assert.deepEqual(snapshot.groups.map((g) => g.counts.waiting), [1, 1])
+  assert.deepEqual(snapshot.groups.map((g) => g.bots[0].status), ['waiting', 'waiting'])
   assert.equal(worker.posts.length, 1)
   await worker.deactivate()
 })
@@ -700,7 +859,7 @@ test('infers bot status from worktrees and live agent signals', () => {
   assert.equal(pausedRes.status, 'paused')
 })
 
-test('builds two-tier snapshot with custom groups taking precedence over db groups', () => {
+test('keeps custom membership alongside the complete shared room and reuses avatar assets', () => {
   const rawBots = [
     {
       id: 'id-design',
@@ -800,7 +959,9 @@ test('builds two-tier snapshot with custom groups taking precedence over db grou
   assert.equal(snapshot.groups[1].latestAuthor, '示例项目团队开发者')
   assert.equal(snapshot.groups[1].latestPreview, '示例任务已完成')
   assert.equal(snapshot.groups[1].memberSessions?.length, 2)
-  assert.deepEqual(snapshot.groups[1].botIds, ['id-dev'])
+  assert.deepEqual(snapshot.groups[1].botIds, ['id-dev', 'id-design'])
+  assert.deepEqual(snapshot.groups[1].bots[1].groupIds, ['group-custom', 'db:demo-group-1'])
+  assert.equal(snapshot.groups[1].bots[1].avatarKey, 'mascot:H2')
   assert.equal(snapshot.groups[1].bots[0].avatarKey, 'custom:id-dev')
   assert.equal(snapshot.avatarAssets['custom:id-dev'], 'data:image/png;base64,AAAA')
   assert.equal(snapshot.groups[1].counts.waiting, 1)
@@ -979,8 +1140,10 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
     groups: [{ id: 'group-1', name: '示例自定义组', icon: '⚡', botIds: ['bot-a'] }]
   })
   assert.equal(saved.ok, true)
-  assert.equal(saved.snapshot.groups.length, 1)
+  assert.equal(saved.snapshot.groups.length, 2)
   assert.equal(saved.snapshot.groups[0].name, '示例自定义组')
+  assert.deepEqual(saved.snapshot.groups[1].botIds, ['bot-a'])
+  assert.equal(saved.snapshot.groups[1].canOpenGroupChat, true)
   assert.equal(saved.snapshot.groups[0].canOpenGroupChat, false)
   assert.equal(saved.snapshot.soloBots.length, 1)
   assert.ok(worker.posts.some((p) => p.event === 'bots.updated'))
