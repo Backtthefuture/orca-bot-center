@@ -111,6 +111,27 @@ test('reports missing CLI, read error and confirmed empty roster separately, the
   await worker.deactivate()
 })
 
+test('logs a sanitized first stderr line on read_failed without exposing credentials', async () => {
+  const secret = 'demo-placeholder-value'
+  const marker = 'backend reported failure'
+  const worker = await mountRoutingWorker(async () => {
+    throw Object.assign(new Error('Command failed'), {
+      code: 1,
+      stderr: `Authorization: Bearer ${secret} ${marker}\nsecond line must not be logged\ntoken=${secret}`
+    })
+  })
+  const snapshot = await worker.request('bots.snapshot', { force: true })
+  assert.equal(snapshot.rosterError?.code, 'read_failed')
+  assert.equal(JSON.stringify(snapshot).includes(secret), false)
+  const log = worker.logs.find((line) => line.startsWith('bots read_failed:'))
+  assert.ok(log, 'expected a read_failed log line')
+  assert.ok(log!.includes(marker))
+  assert.equal(log!.includes(secret), false)
+  assert.equal(log!.includes('second line must not be logged'), false)
+  assert.ok(log!.includes('***'))
+  await worker.deactivate()
+})
+
 test('rejects unrecognized legacy output, but accepts a real text roster, explicit empty list and offline peer', async () => {
   let output = 'unexpected output'
   const worker = await mountRoutingWorker(async (args) => {

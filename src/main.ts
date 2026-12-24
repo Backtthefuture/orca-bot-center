@@ -91,6 +91,21 @@ async function defaultRunOrcaCli(args: string[], timeoutMs = CLI_TIMEOUT_MS): Pr
   return stdout
 }
 
+/** First non-empty stderr line with token/credential patterns redacted; never logs full stderr. */
+function sanitizeCliStderr(error: unknown): string {
+  const raw = (error as { stderr?: unknown } | null)?.stderr
+  const text = Buffer.isBuffer(raw) ? raw.toString('utf8') : typeof raw === 'string' ? raw : ''
+  if (!text) return ''
+  const firstLine = text.split(/\r?\n/).find((line) => line.trim()) ?? ''
+  return firstLine
+    .replace(/\b(authorization|proxy-authorization)\s*[:=]\s*(?:Bearer|Basic)?\s*[^\s,;]+/gi, '$1: ***')
+    .replace(/\b((?:access[_-]?)?token|password|passwd|secret|api[_-]?key)\b\s*[:=]\s*[^\s,;]+/gi, '$1=***')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi, '$1 ***')
+    .replace(/\b[A-Za-z0-9_-]{32,}\b/g, '***')
+    .trim()
+    .slice(0, 200)
+}
+
 function guessImageMime(filePath: string): string | null {
   const ext = extname(filePath).toLowerCase()
   if (ext === '.png') return 'image/png'
@@ -466,9 +481,14 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     try {
       roster = await fetchRawBots()
     } catch (err) {
-      const rosterError: BotsSnapshot['rosterError'] = isCliUnavailable(err)
+      const unavailable = isCliUnavailable(err)
+      const rosterError: BotsSnapshot['rosterError'] = unavailable
         ? { code: 'cli_unavailable', message: CLI_UNAVAILABLE }
         : { code: 'read_failed', message: READ_FAILED }
+      if (!unavailable) {
+        const detail = sanitizeCliStderr(err)
+        orca.log(detail ? `bots read_failed: ${detail}` : 'bots read_failed')
+      }
       warnings.push(rosterError.message)
       return { rawBots: [], remoteWorktrees: [], unreachableHosts: [], rosterError }
     }
