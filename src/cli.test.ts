@@ -2,7 +2,8 @@ import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { isCliUnavailable, resolveOrcaCli } from './cli'
+import { resolveOrcaAppPath } from './bridge'
+import { currentOrcaResources, isCliUnavailable, resolveOrcaCli } from './cli'
 
 test('selects an executable override, the running Mac bundle, then PATH without guessing the app name', async () => {
   if (process.platform === 'win32') return // POSIX permissions and paths
@@ -33,13 +34,15 @@ test('selects an executable override, the running Mac bundle, then PATH without 
     for (const suffix of [
       'MacOS/Orca',
       'Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper',
-      'Helpers/Orca Agents.app/Contents/MacOS/Orca Agents'
+      'Helpers/Orca Agents.app/Contents/MacOS/Orca Agents',
+      'Resources/runtime/bun-aot/orca-runtime'
     ]) {
       assert.equal(await resolveOrcaCli({ ...noResources, execPath: join(bundle, suffix) }), bundled)
     }
     assert.equal(await resolveOrcaCli({ ...noResources, workerEntry: workerEntry + '.bak' }), other)
     assert.equal(await resolveOrcaCli({ ...noResources, execPath: join(bundle, 'bin/node') }), other)
-    assert.equal(await resolveOrcaCli({ ...noResources, execPath: join(bundle, 'MacOS/Other') }), other)
+    assert.equal(await resolveOrcaCli({ ...noResources, execPath: join(bundle, 'MacOS/Renamed') }), bundled)
+    assert.equal(await resolveOrcaCli({ ...noResources, execPath: join(bundle, 'unsupported/Other') }), other)
     await chmod(bundled, 0o600)
     assert.equal(await resolveOrcaCli(ctx), other)
     await assert.rejects(resolveOrcaCli({ ...ctx, path: ':.:relative' }), isCliUnavailable)
@@ -57,4 +60,29 @@ test('preserves other platforms and distinguishes launch failures from a running
   }
   for (const code of ['ENOENT', 'EACCES', 'ENOTDIR', 'ENOEXEC']) assert.ok(isCliUnavailable({ code }))
   for (const code of [1, 127, 'ETIMEDOUT', 'runtime_unavailable']) assert.equal(isCliUnavailable({ code }), false)
+})
+
+test('resource detection stays in the current app even with a renamed Helper, ignores PATH and command overrides', () => {
+  const ctx = { platform: 'darwin', path: '/untrusted/bin', command: '/untrusted/orca' }
+  const contents = '/tmp/AppTranslocation/Name 123.app/Contents'
+  assert.equal(currentOrcaResources(ctx), null)
+  assert.equal(currentOrcaResources({ ...ctx, execPath: contents + '/Frameworks/Another Helper.app/Contents/MacOS/Helper' }), contents + '/Resources')
+  assert.equal(currentOrcaResources({ ...ctx, workerEntry: contents + '/Resources/app.asar.unpacked/out/main/plugin-host-entry.js' }), contents + '/Resources')
+  assert.equal(currentOrcaResources({ ...ctx, workerEntry: contents + '/Resources/app.asar.unpacked/out/main/plugin-host-entry.js.bak' }), null)
+})
+
+test('finds the app from the bundled Bun plugin host of Orca 1.4.324, including under AppTranslocation', () => {
+  // As measured: argv carries no script path and process.resourcesPath is absent.
+  const ctx = { platform: 'darwin', path: '/untrusted/bin', command: '/untrusted/orca', workerEntry: 'plugin-host-entry' }
+  for (const app of ['/Applications/Orca.app',
+    '/private/var/folders/t1/x/T/AppTranslocation/C6235438-FFD6-4078-87BA-165D9F0495C7/d/Orca.app']) {
+    const runtime = app + '/Contents/Resources/runtime/bun-aot/orca-runtime'
+    assert.equal(currentOrcaResources({ ...ctx, execPath: runtime }), app + '/Contents/Resources')
+    assert.equal(resolveOrcaAppPath({ platform: 'darwin', execPath: runtime }), app)
+    for (const execPath of [runtime + '.bak', runtime + '/x', app + '/Contents/Resources/runtime/other/orca-runtime',
+      app + '/Contents/Resources/runtime/bun-aot/bun']) {
+      assert.equal(currentOrcaResources({ ...ctx, execPath }), null)
+    }
+  }
+  assert.equal(currentOrcaResources({ ...ctx, execPath: '/opt/runtime/bun-aot/orca-runtime' }), null)
 })

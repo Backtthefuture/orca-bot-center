@@ -1,0 +1,222 @@
+/* Pieces shared by the sidebar panel and the companion window. Each client
+   maps its own theme onto the --dk-* tokens in its stylesheet. */
+.dk-tabs { display: flex; gap: 2px; min-width: 0; }
+.dk-tab {
+  flex: 1 1 auto;
+  height: 27px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dk-mut);
+  font: 500 12px/1 var(--dk-font);
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.dk-tab span { margin-left: 4px; font-size: 11px; font-variant-numeric: tabular-nums; opacity: .85; }
+.dk-tab:hover { background: var(--dk-hover); color: var(--dk-text); }
+.dk-tab.hot { color: var(--dk-warn); }
+.dk-tab.on { background: var(--dk-sel); color: var(--dk-brand); font-weight: 650; }
+.dk-tab.on.hot { background: var(--dk-warnbg); color: var(--dk-warn); }
+
+.dk-sites { display: flex; flex-wrap: wrap; gap: 4px; }
+.dk-site {
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid var(--dk-line);
+  border-radius: 99px;
+  background: transparent;
+  color: var(--dk-mut);
+  font: 500 11px/1 var(--dk-font);
+  cursor: pointer;
+}
+.dk-site:hover { color: var(--dk-text); background: var(--dk-hover); }
+.dk-site.on { border-color: var(--dk-brand); color: var(--dk-brand); }
+
+.dk-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  margin: 11px 4px 5px;
+  color: var(--dk-mut);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.dk-title span + span { font-size: 10.5px; font-weight: 450; }
+.dk-act {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--dk-line);
+  border-radius: 6px;
+  background: var(--dk-card);
+  color: var(--dk-brand);
+  font: 550 11px/1 var(--dk-font);
+  cursor: pointer;
+}
+.dk-act:hover { background: var(--dk-hover); }
+.dk-more.mut { color: var(--dk-mut); }
+.dk-stale { margin: 0 0 6px; padding: 4px 8px; border-radius: 7px; background: var(--dk-hover); color: var(--dk-mut); font-size: 11px; line-height: 1.5; }
+.dk-hint { padding: 5px 6px; color: var(--dk-mut); font-size: 11.5px; line-height: 1.55; }
+
+.dk-more {
+  display: block;
+  width: 100%;
+  margin: 2px 0 4px;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dk-brand);
+  font: 550 11.5px/1.4 var(--dk-font);
+  text-align: left;
+  cursor: pointer;
+}
+.dk-more:hover { background: var(--dk-hover); }
+
+/* A question from a Bot */
+.dk-need {
+  position: relative;
+  margin-bottom: 4px;
+  border: 1px solid var(--dk-line);
+  border-radius: 9px;
+  background: var(--dk-card);
+}
+.dk-need:hover { border-color: var(--dk-warn); }
+.dk-need-main {
+  width: 100%;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--dk-text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dk-need-main:hover { background: transparent; }
+.dk-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.dk-line { display: flex; align-items: center; gap: 5px; min-width: 0; color: var(--dk-mut); font-size: 11px; line-height: 15px; }
+.dk-line b { overflow: hidden; min-width: 0; white-space: nowrap; text-overflow: ellipsis; font-weight: 550; }
+.dk-line time { margin-left: auto; flex: none; font-variant-numeric: tabular-nums; }
+.dk-host {
+  flex: none;
+  max-width: 40%;
+  padding: 0 4px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--dk-tag);
+  color: var(--dk-brand);
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dk-q {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  font-size: 12.5px;
+  font-weight: 580;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.dk-need.compact .dk-q { -webkit-line-clamp: 2; }
+.dk-sub { overflow: hidden; color: var(--dk-mut); font-size: 11px; line-height: 1.45; white-space: nowrap; text-overflow: ellipsis; }
+.dk-need:not(.seen) .dk-line time { color: var(--dk-warn); }
+.dk-need.seen { background: transparent; }
+.dk-need.seen .dk-q { color: var(--dk-mut); font-weight: 500; }
+.dk-need.stale { border-style: dashed; }
+
+/* The mark takes the place of the age, so a row never grows on hover. */
+.dk-seen {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--dk-line);
+  border-radius: 6px;
+  background: var(--dk-card);
+  color: var(--dk-brand);
+  font: 550 11px/1 var(--dk-font);
+  opacity: 0;
+  cursor: pointer;
+}
+.dk-need:hover .dk-seen, .dk-seen:focus-visible { opacity: 1; }
+.dk-seen:hover { background: var(--dk-hover); }
+
+/* Preview without switching the current chat */
+.dk-row { position: relative; }
+.dk-eye {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  width: 26px;
+  height: 26px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--dk-line);
+  border-radius: 7px;
+  background: var(--dk-card);
+  color: var(--dk-mut);
+  opacity: 0;
+  cursor: pointer;
+}
+.dk-eye svg { width: 14px; height: 14px; display: block; }
+.dk-row:hover > .dk-eye, .dk-eye:focus-visible, .dk-eye.on { opacity: 1; }
+.dk-eye:hover, .dk-eye.on { color: var(--dk-brand); background: var(--dk-hover); }
+.dk-eye:active { transform: translateY(-50%); }
+
+.dk-peek {
+  margin: 2px 0 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-left: 2px solid var(--dk-brand);
+  border-radius: 0 8px 8px 0;
+  background: var(--dk-card);
+  color: var(--dk-text);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.dk-peek > div { display: flex; gap: 8px; }
+.dk-peek b { flex: 0 0 26px; max-width: 74px; color: var(--dk-mut); font-weight: 550; }
+.dk-peek span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dk-peek em { color: var(--dk-mut); font-style: normal; }
+.dk-ask {
+  display: block;
+  width: 100%;
+  padding: 0 0 3px;
+  border: 0;
+  background: transparent;
+  color: var(--dk-warn);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.dk-ask:hover { background: transparent; text-decoration: underline; text-underline-offset: 3px; }
+
+.dk-tab:focus-visible, .dk-site:focus-visible, .dk-more:focus-visible, .dk-need-main:focus-visible,
+.dk-act:focus-visible, .dk-seen:focus-visible, .dk-eye:focus-visible, .dk-ask:focus-visible {
+  outline: 2px solid var(--dk-brand);
+  outline-offset: -1px;
+}
+
+@media (max-width: 255px) {
+  .dk-tab { padding: 0 3px; font-size: 11.5px; }
+  .dk-tab span { margin-left: 2px; font-size: 10.5px; }
+}

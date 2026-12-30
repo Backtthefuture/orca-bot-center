@@ -3,19 +3,27 @@
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { constants } from 'node:fs'
-import { access, chmod, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, readFile, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join, posix, resolve } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { currentOrcaResources } from './cli'
+import { FLOAT_APP, installedFloatApp, sourceSnapshot, verifyCurrentFloatApp } from './float-build'
+import { createHostWindowChannel, parseWindowWrite, resolveHostOrcaPid, verifiedWindowHelper,
+  type HostWindowChannel } from './orca-window'
 import type {
   BotsSnapshot,
   ListChatsInput,
   ListChatsOutput,
+  MarkNeedSeenInput,
+  MarkNeedSeenOutput,
   OpenChatInput,
   OpenChatOutput,
   OpenGroupChatInput,
-  OpenGroupChatOutput
+  OpenGroupChatOutput,
+  UpdatePinnedTargetInput,
+  UpdatePinnedTargetOutput
 } from './protocol'
 
 export const BRIDGE_VERSION = 1
@@ -24,12 +32,24 @@ export const DEFAULT_BRIDGE_FILE = join(DEFAULT_BRIDGE_DIR, 'bot-command-center-
 const MAX_BODY_BYTES = 64 * 1024
 const SSE_PING_INTERVAL_MS = 25_000
 
+const orcaActions = ['sidebar.left.toggle', 'view.tasks', 'sidebar.search.toggle'] as const
+type OrcaAction = typeof orcaActions[number]
+
+function readOrcaAction(body: unknown): OrcaAction | undefined {
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 ||
+      !Object.hasOwn(body, 'action')) return
+  const action = (body as { action: unknown }).action
+  return orcaActions.find(candidate => candidate === action)
+}
+
 export interface BridgeDiscoveryInfo {
   version: number
   port: number
   token: string
   pid: number
   orcaAppPath: string | null
+  hostOrcaPid: number | null
+  bridgeAxTrusted: boolean
   updatedAt: number
 }
 
@@ -38,7 +58,10 @@ export interface LocalBridgeHandlers {
   openChat: (input: OpenChatInput) => Promise<OpenChatOutput>
   openGroupChat: (input: OpenGroupChatInput) => Promise<OpenGroupChatOutput>
   listChats: (input: ListChatsInput) => Promise<ListChatsOutput>
+  updatePinnedTarget?: (input: UpdatePinnedTargetInput) => Promise<UpdatePinnedTargetOutput>
+  markNeedSeen?: (input: MarkNeedSeenInput) => Promise<MarkNeedSeenOutput>
   getActiveWorkspaceId: () => string | null
+  runOrcaCommand?: (action: OrcaAction) => Promise<{ ok: true; action: OrcaAction } | { ok: false; message: string }>
   onFloatConnectionChange?: (connected: boolean) => void
   log?: (message: string) => void
 }
@@ -46,6 +69,8 @@ export interface LocalBridgeHandlers {
 export interface LocalBridgeOptions {
   discoveryFile?: string
   orcaAppPath?: string | null
+  hostWindow?: HostWindowChannel
+  findFloatApp?: () => Promise<string | null>
 }
 
 export interface LocalBridgeHandle {
@@ -53,6 +78,8 @@ export interface LocalBridgeHandle {
   readonly token: string
   readonly discoveryFile: string
   readonly floatConnected: boolean
+  /** Source digest reported by the connected window; null before 1.4. */
+  readonly floatBuild: string | null
   broadcast: (event: string, data: unknown) => boolean
   close: () => Promise<void>
 }
@@ -70,29 +97,13 @@ export function resolveOrcaAppPath(ctx: {
 }): string | null {
   if (ctx.platform !== 'darwin') return null
 
-  const fromResources = ctx.resourcesPath?.match(/^(\/.+\.app)\/Contents\/Resources\/?$/)
-  if (fromResources) return fromResources[1]
-
-  const fromEntry = ctx.workerEntry?.match(/^(\/.+\.app)\/Contents\/Resources\/app\.asar(?:\.unpacked)?\//)
-  if (fromEntry) return fromEntry[1]
-
-  const exec = ctx.execPath
-  if (exec && posix.isAbsolute(exec)) {
-    for (const suffix of [
-      '/Contents/MacOS/Orca',
-      '/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper',
-      '/Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents'
-    ]) {
-      if (exec.endsWith('.app' + suffix)) {
-        return exec.slice(0, -suffix.length)
-      }
-    }
-  }
-  return null
+  const resources = currentOrcaResources({ ...ctx, platform: ctx.platform })
+  return resources ? dirname(dirname(resources)) : null
 }
 
-export async function resolveFloatAppPath(overridePath?: string, moduleUrl = import.meta.url): Promise<string | null> {
-  const appName = 'Bot指挥台小窗.app'
+export async function resolveFloatAppPath(overridePath?: string, moduleUrl = import.meta.url,
+  verify?: (app: string) => Promise<boolean>): Promise<string | null> {
+  const appName = FLOAT_APP
   const candidates: string[] = []
   const envPath = (overridePath ?? process.env.BCC_FLOAT_APP_PATH ?? '').trim()
   if (envPath && isAbsolute(envPath)) {
@@ -121,12 +132,25 @@ export async function resolveFloatAppPath(overridePath?: string, moduleUrl = imp
       if (!(await stat(binary)).isFile()) continue
       await access(binary, constants.X_OK)
       await access(join(candidate, 'Contents', 'Info.plist'))
-      return candidate
+      if (!verify || await verify(candidate)) return candidate
     } catch {
       // Try next candidate.
     }
   }
   return null
+}
+
+// Use one signed source revision for Launch Services and AX. The build in
+// Application Support comes first, then a matching development or hand-placed
+// copy. Merely checking availability never compiles, modifies, removes or launches a GUI.
+export async function findCurrentFloatApp(moduleUrl = import.meta.url): Promise<string | null> {
+  if (process.platform !== 'darwin') return null
+  try {
+    const root = await realpath(fileURLToPath(new URL('../', moduleUrl)))
+    const sources = await sourceSnapshot(root)
+    const verify = (app: string) => verifyCurrentFloatApp(app, sources)
+    return await installedFloatApp(sources) ?? await resolveFloatAppPath('', moduleUrl, verify)
+  } catch { return null }
 }
 
 function isLoopbackAddress(addr: string | undefined): boolean {
@@ -217,10 +241,20 @@ export async function startLocalBridge(
 ): Promise<LocalBridgeHandle> {
   const discoveryFile = options?.discoveryFile ?? DEFAULT_BRIDGE_FILE
   const orcaAppPath = options?.orcaAppPath !== undefined ? options.orcaAppPath : resolveOrcaAppPath()
+  // Lock the PID once to this worker's own GUI ancestor. No route accepts a PID.
+  const hostOrcaPid = options?.hostWindow?.pid ?? (options?.findFloatApp && process.platform === 'darwin'
+    ? await resolveHostOrcaPid(orcaAppPath) : null)
+  const host = options?.hostWindow ?? (hostOrcaPid && options?.findFloatApp
+    ? createHostWindowChannel(hostOrcaPid, verifiedWindowHelper(options.findFloatApp)) : null)
+  async function bridgeState() {
+    const result = await host?.check()
+    return { hostOrcaPid, bridgeAxTrusted: result?.ok === true && result.bridgeAxTrusted }
+  }
   const token = randomBytes(32).toString('hex')
   // Each connection starts independently. A new client has no cached images.
   const sseClients = new Map<ServerResponse, { isFloat: boolean; avatarHash?: string }>()
   let floatCount = 0
+  let floatBuild: string | null = null
   let closed = false
 
   function removeClient(client: ServerResponse): void {
@@ -255,7 +289,7 @@ export async function startLocalBridge(
       }
 
       // Reject browser cross-origin requests to prevent CSRF / DNS rebinding attacks.
-      if (req.headers.origin) {
+      if (req.headers.origin !== undefined) {
         sendJson(res, 403, { ok: false, error: 'origin_not_allowed' })
         return
       }
@@ -277,9 +311,34 @@ export async function startLocalBridge(
           version: BRIDGE_VERSION,
           pid: process.pid,
           orcaAppPath,
+          ...await bridgeState(),
           floatConnected: floatCount > 0,
           activeWorkspaceId: handlers.getActiveWorkspaceId()
         })
+        return
+      }
+
+      if (pathname === '/orca-window') {
+        const sidebar = method === 'GET' && url.search === '?sidebar=1'
+        if (url.search && !sidebar || method === 'GET' &&
+          (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)) {
+          sendJson(res, 400, { ok: false, error: 'invalid_request' })
+          return
+        }
+        if (method !== 'POST' && method !== 'GET') {
+          sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
+          return
+        }
+        const request = method === 'POST' ? parseWindowWrite(await readJsonBody(req)) : null
+        if (method === 'POST' && !request) {
+          sendJson(res, 400, { ok: false, error: 'invalid_frame' })
+          return
+        }
+        if (!host) {
+          sendJson(res, 503, { ok: false, error: 'host_unavailable', hostOrcaPid, bridgeAxTrusted: false })
+          return
+        }
+        sendJson(res, 200, request ? await host.write(request) : await host.read(sidebar))
         return
       }
 
@@ -308,6 +367,8 @@ export async function startLocalBridge(
         res.once('close', () => removeClient(res))
         if (isFloat) {
           floatCount += 1
+          const build = url.searchParams.get('build')
+          floatBuild = build && /^[0-9a-f]{64}$/.test(build) ? build : null
           if (floatCount === 1) handlers.onFloatConnectionChange?.(true)
         }
         // Opt-in bootstrap for WKWebView. The first frame replaces the parallel
@@ -318,6 +379,20 @@ export async function startLocalBridge(
             broadcast('snapshot', { snapshot, activeWorkspaceId: handlers.getActiveWorkspaceId() }, res)
           }
         }
+        return
+      }
+
+      if (method === 'POST' && pathname === '/orca-command') {
+        const action = readOrcaAction(await readJsonBody(req))
+        if (!action) {
+          sendJson(res, 400, { ok: false, error: 'unsupported_action' })
+          return
+        }
+        if (!handlers.runOrcaCommand) {
+          sendJson(res, 501, { ok: false, message: '当前插件不支持原生栏操作。' })
+          return
+        }
+        sendJson(res, 200, await handlers.runOrcaCommand(action))
         return
       }
 
@@ -345,6 +420,39 @@ export async function startLocalBridge(
         const body = (await readJsonBody(req)) as ListChatsInput
         const result = await handlers.listChats(body)
         sendJson(res, 200, result)
+        return
+      }
+
+      if (method === 'POST' && pathname === '/need-seen') {
+        const body = (await readJsonBody(req)) as MarkNeedSeenInput
+        sendJson(res, 200, handlers.markNeedSeen ? await handlers.markNeedSeen(body)
+          : { ok: false, message: '当前插件版本不支持标记。' })
+        return
+      }
+
+      if (method === 'POST' && pathname === '/pinned') {
+        const body = (await readJsonBody(req)) as UpdatePinnedTargetInput
+        if (!handlers.updatePinnedTarget) {
+          sendJson(res, 501, {
+            ok: false,
+            pinnedTargets: { groups: [], bots: [] },
+            message: '当前插件版本不支持置顶同步。'
+          })
+          return
+        }
+        const result = await handlers.updatePinnedTarget(body)
+        const snapshot = result.snapshot
+          ? snapshotForClient(
+            result.snapshot,
+            hashAvatarAssets(result.snapshot.avatarAssets),
+            url.searchParams.get('avatarAssetsHash')
+          )
+          : undefined
+        sendJson(res, 200, {
+          ...result,
+          ...(snapshot ? { snapshot } : {}),
+          activeWorkspaceId: handlers.getActiveWorkspaceId()
+        })
         return
       }
 
@@ -396,6 +504,7 @@ export async function startLocalBridge(
     token,
     pid: process.pid,
     orcaAppPath,
+    ...await bridgeState(),
     updatedAt: Date.now()
   })
 
@@ -432,6 +541,7 @@ export async function startLocalBridge(
   const close = async (): Promise<void> => {
     if (closed) return
     closed = true
+    host?.close()
     clearInterval(pingTimer)
     for (const client of sseClients.keys()) {
       removeClient(client)
@@ -447,5 +557,6 @@ export async function startLocalBridge(
     await removeDiscoveryFileIfOwned(discoveryFile, token)
   }
 
-  return { port, token, discoveryFile, get floatConnected() { return floatCount > 0 }, broadcast, close }
+  return { port, token, discoveryFile, get floatConnected() { return floatCount > 0 },
+    get floatBuild() { return floatCount > 0 ? floatBuild : null }, broadcast, close }
 }

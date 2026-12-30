@@ -21,7 +21,12 @@
       avatarAssets: { pic: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' }
     }
     send({ type: 'snapshot', snapshot, activeWorkspaceId: 'folder:room-0' })
-    expect(document.querySelector('.group-help')?.textContent.includes('「群组设置」中添加 Bot'), 'native membership guidance')
+    const tab = (id) => document.querySelector(`[data-tab="${id}"]`).click()
+    const eye = () => document.querySelector('.grp > .dk-eye')
+    eye().click()
+    expect(document.querySelector('.dk-peek')?.textContent.includes('「群组设置」中添加 Bot'), 'native membership guidance')
+    eye().click()
+    expect(!document.querySelector('.dk-peek') && !posted.length, 'a preview never opens a chat')
     for (const group of groups) {
       const button = document.querySelector(`[data-toggle-group="${group.id}"]`)
       if (button.getAttribute('aria-expanded') === 'false') button.click()
@@ -90,6 +95,123 @@
     send({ type: 'snapshot', snapshot })
     document.querySelector('[data-toggle-group]').click()
     expect(all('.memberbox').length === 1 && all(`${selector}.active`).length === 2, 'independent collapse')
+    const hosts = [{ id: 'studio', label: 'Mac Studio' }, { id: 'mini', label: 'Mac Mini' }]
+    const twins = hosts.map(({ id, label }) => ({
+      host: id, hostLabel: label, name: '同名项目', source: 'db', id: 'db:same', groupId: 'same',
+      folderWorkspaceId: 'same-' + id, canOpenGroupChat: true, catalogStatus: 'ready', freshUntil: Date.now() + 60_000,
+      bots: [{ id: 'same-bot', host: id, hostLabel: label, name: '同名助手', status: 'idle', isRemote: true, avatarKey: 'pic' }]
+    }))
+    send({ type: 'snapshot', snapshot: { hosts, groups: twins, avatarAssetsHash: 'test' } })
+    expect(all('.grp-host').map(s => s.textContent).join() === 'Studio,Mini', 'short node names')
+    const keys = hosts.map(h => JSON.stringify(['room', h.id, 'same']))
+    expect(all('[data-toggle-group]').map(el => el.dataset.toggleGroup).join() === keys.join(), 'scoped collapse')
+    for (const key of keys) {
+      const button = all('[data-toggle-group]').find(el => el.dataset.toggleGroup === key)
+      if (button.getAttribute('aria-expanded') === 'false') button.click()
+    }
+    expect(all('.memberbox img').length === 2, 'same bot IDs show separate, cached portraits')
+    all('[data-open-group]')[1].click()
+    const remote = posted.at(-1)
+    expect(remote.type === 'openGroup' && remote.payload.host === 'mini' && remote.payload.groupId === keys[1], 'scoped open')
+    send({ type: 'openResult', openRequestSeq: remote.openRequestSeq, ok: true, workspaceId: 'folder:same-mini' })
+    send({ type: 'workspace', activeWorkspaceId: null })
+    expect(all('.grp.active').length === 1 && all('.grp.active .grp-host')[0]?.textContent === 'Mini', 'remote group receipt')
+    const blocked = [{ ...twins[0], freshUntil: 1 }, { ...twins[1], catalogStatus: 'unreachable' }]
+    send({ type: 'snapshot', snapshot: { hosts, groups: blocked, avatarAssetsHash: 'test' } })
+    const count = posted.length
+    expect(!all('[data-open-group]').length && all('[data-room-hint]').length === 2, 'expired and offline links disabled')
+    all('[data-room-hint]')[0].click()
+    expect(posted.length === count, 'no member fallback')
+    // Context menu & pinning DOM checks inside real WKWebView
+    send({
+      type: 'snapshot',
+      snapshot: {
+        groups: [
+          { id: 'db:g1', source: 'db', name: '群一', host: 'local', folderWorkspaceId: 'r1', canOpenGroupChat: true, bots: [] },
+          { id: 'db:g2', source: 'db', name: '群二', host: 'local', folderWorkspaceId: 'r2', canOpenGroupChat: true, bots: [] }
+        ],
+        soloBots: [
+          { id: 's1', name: '独立甲', host: 'local', status: 'idle', folderWorkspaceId: 's1' },
+          { id: 's2', name: '独立乙', host: 'local', status: 'working', folderWorkspaceId: 's2' }
+        ],
+        pinnedTargets: { groups: ['db:g2'], bots: ['local::s1'] },
+        avatarAssetsHash: 'test'
+      }
+    })
+    expect(all('.grp-name').map((el) => el.textContent).join() === '群二,群一', 'pinned group rendered first')
+    expect(all('.pinned-divider').length === 1, 'divider between pinned and unpinned groups')
+    tab('bots')
+    expect(all('.pinned-divider').length === 1 && all('.item').length === 2, 'divider between pinned and unpinned Bots')
+    tab('home')
+    expect(all('[data-open-bot="local::s1"]').length === 1 && all('[data-open-bot="local::s2"]').length === 1, 'overview lists each once')
+    // Right-click pinned group -> menu shows 取消置顶, 打开群工作区, 展开成员 (no moveTop when only 1 pinned)
+    document.querySelector('.grp-wrap[data-group-id="db:g2"] .grp').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 80 }))
+    const groupMenuActions = all('#bccContextMenu [data-ctx-action]').map((el) => el.dataset.ctxAction)
+    expect(groupMenuActions.join() === 'unpin,openGroup,toggleCollapse', 'group context menu actions: ' + groupMenuActions.join())
+    document.querySelector('#bccContextMenu [data-ctx-action="unpin"]').click()
+    expect(posted.at(-1).type === 'updatePinned' && posted.at(-1).payload.kind === 'group' && posted.at(-1).payload.key === 'db:g2' && posted.at(-1).payload.action === 'unpin', 'group unpin message')
+    expect(!document.getElementById('bccContextMenu'), 'menu closes after click')
+    // Right-click bot -> copy @Bot名 sends native copyText
+    document.querySelector('[data-open-bot="local::s1"]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 60, clientY: 160 }))
+    document.querySelector('#bccContextMenu [data-ctx-action="copyMention"]').click()
+    expect(posted.at(-1).type === 'copyText' && posted.at(-1).text === '@独立甲 ', 'copyText native fallback')
+    // Questions from Bots: exact target, own mark, no answer sent, no guessing.
+    const now = Date.now()
+    const ask = (key, extra) => ({ key, host: 'local', botId: 's1', botName: '独立甲', title: '事项' + key, question: '选哪个？' + key,
+      detail: '', options: ['甲', '乙'], decisions: 1, askedAt: now - 60_000, stamp: 'e1', chatId: 'c-' + key, home: false, ...extra })
+    const asking = {
+      groups: [{ id: 'db:g1', source: 'db', name: '精读项目', host: 'local', folderWorkspaceId: 'r1', canOpenGroupChat: true, bots: [] },
+        { id: 'db:g2', source: 'db', name: '经典解读', host: 'local', folderWorkspaceId: 'r2', canOpenGroupChat: true, bots: [] }],
+      soloBots: [{ id: 's1', name: '独立甲', host: 'local', status: 'idle', folderWorkspaceId: 's1' },
+        { id: 's2', name: '文档助手', host: 'local', status: 'idle', folderWorkspaceId: 's2' }],
+      needs: { total: 3, failedHosts: [], items: [ask('1', {}), ask('2', { groupId: 'db:g2', chatId: null }), ask('3', { askedAt: now - 9e8 })] },
+      counts: { all: 2, waiting: 0, working: 0, idle: 2, paused: 0 }, avatarAssetsHash: 'test'
+    }
+    send({ type: 'snapshot', snapshot: asking })
+    expect(all('.dk-need').length === 2 && document.querySelector('[data-tab=needs]').textContent === '等我2', 'recent questions only')
+    expect(document.querySelector('.panefoot').textContent.includes('2 件等你'), 'footer counts questions')
+    tab('needs')
+    document.querySelector('[data-toggle-older]').click()
+    expect(all('.dk-need').length === 3, 'backlog on request')
+    let before = posted.length
+    document.querySelector('[data-seen-need="1"]').click()
+    expect(posted.length === before + 1 && posted.at(-1).type === 'needSeen' && posted.at(-1).payload.seen === true, 'a mark is only a mark')
+    expect(!document.querySelector('[data-open-need="1"]') && document.querySelector('[data-tab=needs]').textContent === '等我1', 'seen leaves the queue')
+    document.querySelector('[data-toggle-seen]').click()
+    expect(document.querySelector('[data-open-need="1"]').closest('.dk-need').matches('.seen'), 'seen is folded, not answered')
+    // Everything at once, the backlog included, and back again.
+    const all3 = document.querySelector('[data-seen-all]')
+    expect(all3.textContent === '全部看过（2）', 'says how many')
+    all3.click()
+    expect(posted.at(-1).type === 'needSeen' && posted.at(-1).payload.keys.join() === '2,3' && posted.at(-1).payload.seen === true, 'one request, only what was unseen')
+    expect(document.querySelector('[data-tab=needs]').textContent === '等我' + 0 && all('.dk-need.seen').length === 3 && !document.querySelector('[data-seen-all]'), 'nothing left to mark')
+    document.querySelector('[data-undo-seen]').click()
+    expect(posted.at(-1).payload.keys.join() === '2,3' && posted.at(-1).payload.seen === false, 'undo restores exactly those')
+    expect(document.querySelector('[data-tab=needs]').textContent === '等我1' && all('.dk-need.seen').length === 1, 'the earlier mark stays')
+    document.querySelector('[data-open-need="1"]').click()
+    const chat = posted.at(-1)
+    expect(chat.type === 'openBot' && chat.payload.chatId === 'c-1' && chat.payload.targetType === 'chat' &&
+      chat.payload.fallback === 'bot' && chat.payload.botId === 's1', 'the chat it was asked in')
+    send({ type: 'openResult', openRequestSeq: chat.openRequestSeq, ok: true })
+    before = posted.length
+    document.querySelector('[data-open-need="2"]').click()
+    const room = posted.slice(before).find(m => m.type.startsWith('open'))
+    expect(room.type === 'openGroup' && room.payload.groupId === 'db:g2' && !room.payload.botId, 'a room question opens the room')
+    send({ type: 'openResult', openRequestSeq: room.openRequestSeq, ok: true })
+    send({ type: 'openSearch' })
+    const field = document.getElementById('quickSearchInput')
+    const type = (value) => { field.value = value; field.dispatchEvent(new Event('input', { bubbles: true })) }
+    const enter = () => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    before = posted.length
+    type('jd')
+    expect(all('.search-row').length === 2 && !document.querySelector('.search-row.selected'), 'pinyin initials, nothing preselected')
+    enter()
+    expect(posted.length === before && document.querySelector('#searchHint.warn'), 'Enter never guesses')
+    type('wdzs')
+    enter()
+    expect(posted.slice(before).find(m => m.type === 'openBot')?.payload.botId === 's2', 'a single match opens')
+    send({ type: 'openResult', openRequestSeq: posted.findLast(m => m.type === 'openBot').openRequestSeq, ok: true })
+    tab('home')
     return 'ok'
   } catch (error) {
     return String(error)

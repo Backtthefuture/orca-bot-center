@@ -18,33 +18,32 @@ function* onPath(command: string, path: string | undefined) {
   }
 }
 
+/** Resolve the current app only. A PATH lookup or CLI override must never select executable modules. */
+export function currentOrcaResources(ctx: CliContext = {
+  platform: process.platform,
+  resourcesPath: (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
+  workerEntry: process.argv[1],
+  execPath: process.execPath
+}): string | null {
+  if (ctx.platform !== 'darwin') return null
+  const entry = ctx.workerEntry?.match(/^(\/.+\.app\/Contents\/Resources)\/app\.asar(?:\.unpacked)?\/out\/main\/plugin-host-entry\.js$/)
+  if (entry) return entry[1]
+  // Orca 1.4.324 runs plugin workers in its bundled Bun runtime. That host is
+  // not an Electron helper, has no resourcesPath and no script path in argv.
+  const bun = ctx.execPath?.match(/^(\/.+\.app\/Contents\/Resources)\/runtime\/bun-aot\/orca-runtime$/)
+  if (bun) return bun[1]
+  const executable = ctx.execPath?.match(/^(\/.+?\.app\/Contents)\/(?:(?:Frameworks|Helpers)\/[^/]+\.app\/Contents\/)?MacOS\/[^/]+$/)
+  if (executable) return posix.join(executable[1], 'Resources')
+  return ctx.resourcesPath?.match(/^(\/.+\.app\/Contents\/Resources)\/?$/)?.[1] ?? null
+}
+
 function* macCandidates(ctx: CliContext, command: string) {
   if (posix.isAbsolute(command)) yield command
   else if (command && !command.includes('/')) yield* onPath(command, ctx.path)
 
-  // The trusted worker is forked separately from agent shells. Normally Electron
-  // exposes the outer app's Resources directory even in a nested Helper process.
-  if (ctx.resourcesPath && posix.isAbsolute(ctx.resourcesPath)) {
-    yield posix.join(ctx.resourcesPath, 'bin', 'orca')
-  }
-  const entry = ctx.workerEntry?.match(/^(\/.+\.app\/Contents\/Resources)\/app\.asar(?:\.unpacked)?\/out\/main\/plugin-host-entry\.js$/)
-  if (entry) yield posix.join(entry[1], 'bin', 'orca')
-
-  // Only accept the host executable's known bundle layouts. Never search parent
-  // directories, guess the app name or pick another copy from Downloads.
-  const exec = ctx.execPath
-  if (exec && posix.isAbsolute(exec)) {
-    for (const suffix of [
-      '/Contents/MacOS/Orca',
-      '/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper',
-      '/Contents/Helpers/Orca Agents.app/Contents/MacOS/Orca Agents'
-    ]) {
-      if (exec.endsWith('.app' + suffix)) {
-        yield posix.join(exec.slice(0, -suffix.length), 'Contents', 'Resources', 'bin', 'orca')
-        break
-      }
-    }
-  }
+  // Use the same bundle discovery in the main app and in nested helpers.
+  const resources = currentOrcaResources(ctx)
+  if (resources) yield posix.join(resources, 'bin', 'orca')
   yield* onPath('orca', ctx.path)
 }
 

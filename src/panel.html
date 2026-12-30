@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bot 指挥台</title>
   <link rel="stylesheet" href="./panel.css" />
+  <link rel="stylesheet" href="../float/web/desk.css" />
 </head>
 <body>
   <div class="app">
@@ -14,11 +15,7 @@
           <span class="panel-title">Bot 指挥台</span>
         </div>
         <div class="panel-actions">
-          <div class="view-switch" role="group" aria-label="视图切换">
-            <button type="button" class="view-btn active" id="gridBtn">宫格</button>
-            <button type="button" class="view-btn" id="listBtn">列表</button>
-          </div>
-          <button type="button" class="icon-btn" id="floatBtn" title="打开并展开小窗">小窗</button>
+          <button type="button" class="icon-btn" id="floatBtn" title="打开小窗，首次使用时按需在本机构建">小窗</button>
           <button type="button" class="icon-btn" id="managerBtn" title="群组管理">群组</button>
           <button type="button" class="icon-btn" id="refreshBtn" title="刷新 Bot 状态">
             <span class="spin-icon">↻</span>
@@ -31,7 +28,7 @@
           type="text"
           class="search-input"
           id="searchInput"
-          placeholder="搜索 Bot / 群组 / 职责…"
+          placeholder="名称、职责、首字母"
           autocomplete="off"
         />
         <select class="host-select" id="hostSelect" aria-label="节点筛选">
@@ -39,9 +36,19 @@
         </select>
       </div>
 
-      <div class="status-pills" id="statusPills"></div>
+      <div id="deskTabs"></div>
+
+      <div class="bot-tools hidden" id="botTools">
+        <div class="status-pills" id="statusPills"></div>
+        <div class="view-switch" role="group" aria-label="视图切换">
+          <button type="button" class="view-btn" id="gridBtn">宫格</button>
+          <button type="button" class="view-btn active" id="listBtn">列表</button>
+        </div>
+      </div>
     </header>
 
+    <div id="floatNotice" class="float-notice hidden" role="status"></div>
+    <div id="catalogNotice" class="catalog-notice hidden" role="status"></div>
     <section class="manager-drawer hidden" id="managerDrawer" aria-label="群组管理">
       <div class="manager-head">
         <span class="manager-title">群组管理</span>

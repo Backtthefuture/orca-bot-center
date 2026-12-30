@@ -20,25 +20,37 @@ test('Swift reuses discovery, rotates on 401 and restores SSE after the worker c
   t.after(() => rm(dir, { recursive: true, force: true }))
   const binary = join(dir, 'check')
   const file = join(dir, 'discovery.json')
-  await run('swiftc', ['-D', 'BCC_BRIDGE_TEST', 'swift/main.swift', 'tests/BridgeChecks.swift', '-o', binary], { cwd: root })
+  await run('swiftc', ['-D', 'BCC_BRIDGE_TEST', '-framework', 'Carbon', 'swift/main.swift', 'swift/WingBridge.swift', 'swift/DockPresentation.swift', 'tests/BridgeChecks.swift', '-o', binary], { cwd: root })
 
   const calls = []
+  const commands = []
   function discover(token) {
     writeFileSync(file, JSON.stringify({ version: 1, port: server.address().port, token }), { mode: 0o600 })
   }
   const server = createServer((req, res) => {
-    req.resume()
     calls.push([req.method, req.url, req.headers.authorization])
+    if (req.url === '/orca-command') {
+      let payload = ''
+      req.setEncoding('utf8')
+      req.on('data', data => { payload += data })
+      req.on('end', () => {
+        const body = JSON.parse(payload)
+        commands.push(body)
+        res.end(JSON.stringify({ ok: body.action !== 'sidebar.search.toggle', action: body.action }))
+      })
+      return
+    }
+    req.resume()
     switch (calls.length) {
       case 1: unlinkSync(file); break
       case 2: discover('second'); break
       case 3: res.writeHead(401).end(); return
-      case 5:
+      case 9:
         discover('third')
         res.writeHead(200, { 'Content-Type': 'text/event-stream' })
         res.end('event: snapshot\ndata: 1\n\n')
         return
-      case 6:
+      case 10:
         res.writeHead(200, { 'Content-Type': 'text/event-stream' })
         res.write('event: snapshot\ndata: 2\n\n')
         return
@@ -53,8 +65,11 @@ test('Swift reuses discovery, rotates on 401 and restores SSE after the worker c
     throw new Error([err.message, err.stdout, err.stderr, JSON.stringify(calls)].join('\n'))
   })
   const first = ['POST', '/open-chat', 'Bearer first']
+  assert.deepEqual(commands, ['sidebar.left.toggle', 'view.tasks', 'sidebar.search.toggle'].map(action => ({ action })))
   assert.deepEqual(calls, [
     first, first, first, ['POST', '/open-chat', 'Bearer second'],
+    ['POST', '/pinned', 'Bearer second'],
+    ...commands.map(() => ['POST', '/orca-command', 'Bearer second']),
     ['GET', '/events?snapshot=1&client=float', 'Bearer second'],
     ['GET', '/events?snapshot=1&client=float', 'Bearer third']
   ])

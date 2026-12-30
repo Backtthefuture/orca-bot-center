@@ -2,6 +2,8 @@
 
 export type BotStatus = 'working' | 'waiting' | 'idle' | 'paused'
 
+export type ColorScheme = 'light' | 'dark'
+
 export type ViewMode = 'grid' | 'list'
 
 export type OpenTargetType = 'group' | 'bot' | 'chat'
@@ -29,6 +31,8 @@ export interface BotItem {
   paused: boolean
   host: string
   hostLabel: string
+  hostShort?: string
+  catalogStatus?: CatalogStatus
   isRemote: boolean
   chatsCount: number
   hasHomeChat: boolean
@@ -43,8 +47,48 @@ export interface BotItem {
   /** Bare ID of the unique botHome folder, never an arbitrary child workspace. */
   folderWorkspaceId?: string | null
   hostUnreachable?: boolean
+  routeUnavailable?: boolean
   activeSessionTitle?: string | null
+  /** Short, in-memory previews from the live worktree list. Never written to storage. */
+  lastAsked?: string
+  lastSaid?: string
 }
+
+/** A question a Bot has put to the owner. Reading or marking it never answers it. */
+export interface NeedItem {
+  key: string
+  host: string
+  botId: string
+  botName: string
+  title: string
+  question: string
+  detail: string
+  options: string[]
+  decisions: number
+  askedAt: number
+  stamp: string
+  chatId: string | null
+  home: boolean
+  /** Section ID of the shared room it was asked in. */
+  groupId?: string
+  /** Name of that room. Without a groupId the room can no longer be found. */
+  roomName?: string
+  seen?: boolean
+  /** Kept from before its computer went out of reach. */
+  stale?: boolean
+}
+
+export interface NeedsSnapshot {
+  items: NeedItem[]
+  total: number
+  failedHosts: string[]
+}
+
+/** One question, or every question the owner had on screen when marking all. */
+export interface MarkNeedSeenInput { key?: string; keys?: string[]; seen: boolean }
+export interface MarkNeedSeenOutput { ok: boolean; message?: string }
+export interface SetHostAliasInput { host: string; alias: string }
+export interface SetHostAliasOutput { ok: boolean; snapshot?: BotsSnapshot; message?: string }
 
 export interface BotGroupMemberSession {
   botId: string
@@ -62,6 +106,12 @@ export interface BotGroup {
   counts: StatusCounts
   groupId?: string | null
   host?: string
+  hostLabel?: string
+  hostShort?: string
+  origin?: 'sqlite' | 'paired'
+  catalogStatus?: CatalogStatus
+  freshUntil?: number
+  unresolvedMembers?: number
   folder?: string | null
   folderWorkspaceId?: string | null
   memberSessions?: BotGroupMemberSession[]
@@ -78,9 +128,36 @@ export interface CustomGroupConfig {
   botIds: string[]
 }
 
+export interface PinnedTargetsConfig {
+  groups: string[]
+  bots: string[]
+}
+
+export interface UpdatePinnedTargetInput {
+  kind: 'group' | 'bot'
+  key: string
+  action: 'pin' | 'unpin' | 'moveTop'
+}
+
+export interface UpdatePinnedTargetOutput {
+  ok: boolean
+  pinnedTargets: PinnedTargetsConfig
+  snapshot?: BotsSnapshot
+  message?: string
+}
+
+export type CatalogStatus = 'ready' | 'empty' | 'syncing' | 'unreachable' | 'unsupported'
 export interface HostNodeInfo {
+  routeUnavailable?: boolean
+  catalogStatus?: CatalogStatus
+  /** One line for people, when this node's groups are missing or only a saved copy. */
+  catalogNotice?: string
+  rosterStatus?: 'ready' | 'unreachable' | 'unknown'
+  workspaceStatus?: 'ready' | 'unavailable' | 'unknown'
   id: string
   label: string
+  /** The pairing name, when the owner gave this node another name here. */
+  nodeName?: string
   count: number
   isRemote: boolean
   unreachable?: boolean
@@ -100,14 +177,21 @@ export interface BotsSnapshot {
   groups: BotGroup[]
   soloBots: BotItem[]
   customGroups: CustomGroupConfig[]
+  pinnedTargets?: PinnedTargetsConfig
   avatarAssets: Record<string, string>
   hosts: HostNodeInfo[]
   unreachableHosts?: string[]
   counts: StatusCounts
+  /** Absent until the first read. Absent is not the same as "nothing waiting". */
+  needs?: NeedsSnapshot
   updatedAt: number
   activeWorkspaceId?: string | null
+  /** Orca's own appearance, as its panel last reported it. */
+  colorScheme?: ColorScheme
   /** Only a failed roster read. An empty list and an offline peer are valid results. */
   rosterError?: { code: 'cli_unavailable' | 'read_failed'; message: string }
+  /** The roster is the last good one, not a fresh read. `at` is absent after a restart. */
+  rosterStale?: { at?: number; starting?: boolean }
   warnings: string[]
 }
 
@@ -119,6 +203,8 @@ export interface OpenChatInput {
   chatId?: string
   /** Optional panel hint. Only a consistency check against the independently verified Home. */
   folderWorkspaceId?: string
+  /** With a chatId: open the Bot itself if that chat has since been closed. */
+  fallback?: 'bot'
 }
 
 export interface OpenChatOutput {
@@ -185,9 +271,22 @@ export interface SaveCustomGroupsOutput {
   snapshot: BotsSnapshot
 }
 
+export interface AvatarBatch {
+  assets: Record<string, string>
+  deferred: string[]
+}
+
+export interface FloatStatus {
+  connected: boolean
+  phase?: 'building' | 'opening' | 'failed'
+  message?: string
+  /** What to run in Terminal before trying again. */
+  command?: string
+}
+
 export interface OpenFloatWindowOutput {
   ok: boolean
-  via?: 'control' | 'open'
+  via?: 'control' | 'open' | 'building'
   appPath?: string
   message?: string
 }
@@ -196,6 +295,8 @@ declare module 'orca' {
   interface PluginRequests {
     /** Fetch grouped bots, solo bots, host list, and realtime status counts. */
     'bots.snapshot': { input: { force?: boolean } | undefined; output: BotsSnapshot }
+    /** Only keys present in the worker's current roster are eligible. */
+    'bots.avatarAssets': { input: { keys: string[] }; output: AvatarBatch }
     /** Open a verified Bot workspace or focus an exact chatId. */
     'bots.openChat': { input: OpenChatInput; output: OpenChatOutput }
     /** Open an Orca Bot Group chat directly from a group header. */
@@ -204,8 +305,14 @@ declare module 'orca' {
     'bots.listChats': { input: ListChatsInput; output: ListChatsOutput }
     /** Save user-defined groups to plugin storage and return updated snapshot. */
     'bots.saveCustomGroups': { input: SaveCustomGroupsInput; output: SaveCustomGroupsOutput }
+    /** Pin, unpin, or move a group or Bot to the top of pinned targets. */
+    'bots.updatePinnedTarget': { input: UpdatePinnedTargetInput; output: UpdatePinnedTargetOutput }
+    /** Mark a question as looked at. The Orca item stays as it is. */
+    'bots.markNeedSeen': { input: MarkNeedSeenInput; output: MarkNeedSeenOutput }
+    /** Give a paired node a readable name in this plugin only. */
+    'bots.setHostAlias': { input: SetHostAliasInput; output: SetHostAliasOutput }
     /** Read the companion's connection without opening it. */
-    'bots.floatWindowStatus': { input: undefined; output: { connected: boolean } }
+    'bots.floatWindowStatus': { input: undefined; output: FloatStatus }
     /** Show the full window and bring the single companion instance forward. */
     'bots.openFloatWindow': { input: undefined; output: OpenFloatWindowOutput }
   }
@@ -213,6 +320,7 @@ declare module 'orca' {
   interface PluginPanelEvents {
     /** Broadcast to open panels whenever bot status or grouping changes. */
     'bots.updated': BotsSnapshot
-    'bots.floatWindowChanged': { connected: boolean }
+    'bots.invalidated': { updatedAt: number }
+    'bots.floatWindowChanged': FloatStatus
   }
 }

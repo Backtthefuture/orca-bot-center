@@ -5,7 +5,10 @@ import {
   buildListChatsPayload,
   buildOpenChatPayload,
   buildOpenGroupChatPayload,
+  createAvatarFetcher,
   createInitialPanelState,
+  draftMemberships,
+  viewPreference,
   findPanelBot,
   getAllBotsFromSnapshot,
   getVisibleSections,
@@ -188,7 +191,7 @@ test('renders Plan A group header, 2-line grid names, list view, real avatars, c
   assert.ok(gridHtml.includes('class="group-open-area" data-open-group="db:group-demo" data-target-type="group"'))
   assert.ok(gridHtml.includes('group-stack-av'))
   assert.ok(gridHtml.includes('示例项目团队开发者：示例任务已完成'))
-  assert.ok(gridHtml.includes('进群聊 ↗'))
+  assert.ok(gridHtml.includes('群工作区 ↗'))
   assert.equal(gridHtml.includes('左侧栏打开'), false)
   assert.ok(gridHtml.includes('data-open-bot="b1" data-target-type="bot"'))
   assert.ok(gridHtml.includes('1 等你'))
@@ -220,7 +223,8 @@ test('renders Plan A group header, 2-line grid names, list view, real avatars, c
     state
   )
   assert.ok(unsyncedHtml.includes('左侧栏打开'))
-  assert.equal(unsyncedHtml.includes('进群聊 ↗'), false)
+  assert.ok(!unsyncedHtml.includes('data-open-group='))
+  assert.equal(unsyncedHtml.includes('群工作区 ↗'), false)
 
   // Status pills & host selector
   const pillsHtml = renderStatusPillsHtml(SAMPLE_SNAPSHOT.counts, 'waiting')
@@ -356,12 +360,12 @@ test('custom assignments are independent and the manager has one choice per host
   const draft = ['p', 'q'].map((id) => ({ id, name: id, icon: '', botIds: [] as string[] }))
   toggleDraftMembership(draft, 'p', 'b1')
   const before = renderManagerHtml(draft, getAllBotsFromSnapshot(SAMPLE_SNAPSHOT), SAMPLE_SNAPSHOT, {})
-  assert.equal(before.match(/data-mgr-toggle-bot="b1" aria-pressed="true"/g)?.length, 1)
-  assert.equal(before.match(/data-mgr-toggle-bot="b1" aria-pressed="false"/g)?.length, 1)
+  assert.equal(before.match(/data-mgr-toggle-bot="\[&quot;local&quot;,&quot;b1&quot;\]" aria-pressed="true"/g)?.length, 1)
+  assert.equal(before.match(/data-mgr-toggle-bot="\[&quot;local&quot;,&quot;b1&quot;\]" aria-pressed="false"/g)?.length, 1)
   toggleDraftMembership(draft, 'q', 'b1')
   assert.deepEqual(draft.map((g) => g.botIds), [['b1'], ['b1']])
   const html = renderManagerHtml(draft, getAllBotsFromSnapshot(SAMPLE_SNAPSHOT), SAMPLE_SNAPSHOT, {})
-  assert.equal(html.match(/data-mgr-toggle-bot="b1"/g)?.length, 2)
+  assert.equal(html.match(/data-mgr-toggle-bot="\[&quot;local&quot;,&quot;b1&quot;\]"/g)?.length, 2)
   toggleDraftMembership(draft, 'q', 'b1')
   assert.deepEqual(draft.map((g) => g.botIds), [['b1'], []])
 })
@@ -430,4 +434,136 @@ test('builds strict JSON-safe RPC payloads with explicit targetType isolation', 
   assert.equal('groupName' in minimalGroupPayload, false)
   assert.equal('host' in minimalGroupPayload, false)
   assert.equal('folderWorkspaceId' in minimalGroupPayload, false)
+})
+
+test('first paint and invalid settings use list, but an existing ui.viewMode always wins', () => {
+  assert.equal(createInitialPanelState().view, 'list')
+  assert.equal(createInitialPanelState('invalid').view, 'list')
+  assert.equal(viewPreference(null, undefined), 'list')
+  assert.equal(viewPreference('grid', 'list'), 'grid')
+  assert.equal(viewPreference('list', 'grid'), 'list')
+  assert.equal(viewPreference(undefined, 'grid'), 'grid')
+})
+
+test('missing images use a bounded batch, no retry loop after an error, invalidation permits recovery and old keys are evicted', async () => {
+  const cache: Record<string, string> = {}
+  let requests = 0
+  const loader = createAvatarFetcher(cache, async (keys: string[]) => {
+    requests++
+    if (requests === 1) throw Error('not ready')
+    if (requests === 2) return { deferred: keys, assets: {} }
+    return { assets: { x: 'data:image/png;base64,AAAA', y: 'https://untrusted' } }
+  }, () => {})
+  const snap = { soloBots: [{ id: 'x', avatarKey: 'x' }, { id: 'y', avatarKey: 'y' }], updatedAt: 1 }
+  await loader(snap)
+  await loader(snap)
+  assert.equal(requests, 1)
+  await loader({ ...snap, updatedAt: 2 })
+  assert.equal(requests, 2)
+  await loader({ ...snap, updatedAt: 3 })
+  assert.deepEqual(cache, { x: 'data:image/png;base64,AAAA' })
+  await loader({ soloBots: [], updatedAt: 4 })
+  assert.deepEqual(cache, {})
+  assert.equal(requests, 3)
+})
+
+test('node badges, search, drawer, independent collapse and selection use host-qualified rooms and block unsafe duplicate folders', () => {
+  const hosts = [{ id: 'one', label: 'Mac Studio' }, { id: 'two', label: 'Mac Mini' }]
+  const groups = hosts.map(({ id, label }) => ({
+    id: 'db:same', groupId: 'same', name: '同名', host: id, hostLabel: label, folderWorkspaceId: 'folder-' + id,
+    source: 'db', canOpenGroupChat: true, catalogStatus: 'ready', freshUntil: Date.now() + 60_000,
+    bots: [{ id: 'bot', name: '成员', host: id, hostLabel: label, isRemote: true, status: 'working' }]
+  }))
+  const snapshot = { hosts, groups }
+  const roomKeys = hosts.map(h => JSON.stringify(['room', h.id, 'same']))
+  const state = { ...createInitialPanelState(), snapshot, loading: false, collapsed: { [roomKeys[0]]: true } }
+  const parts = getVisibleSections(snapshot, state)
+  assert.deepEqual(parts.map(s => s.id), roomKeys)
+  const html = renderSectionsHtml(parts, state)
+  assert.equal(html.match(/group-block collapsed/g)?.length, 1)
+  assert.equal(html.match(/data-open-group=/g)?.length, 2)
+  assert.ok(html.includes('>Studio</span>') && html.includes('>Mini</span>'))
+  assert.ok(!html.includes('>Mac St</span>') && html.includes('title="Mac Studio"'))
+  assert.equal(getVisibleSections(snapshot, { ...state, search: 'Mac Studio' }).length, 1)
+  selectPanelWorkspace(state, 'folder:folder-two')
+  assert.equal(state.selectedGroupId, roomKeys[1])
+  selectPanelWorkspace(state, null)
+  assert.equal(state.selectedGroupId, roomKeys[1])
+  const drawer = renderManagerHtml([{ id: 'test', name: 'Test', botIds: [] }], getAllBotsFromSnapshot(snapshot), snapshot, {})
+  assert.ok(drawer.includes('成员 · Studio') && drawer.includes('成员 · Mini'))
+  const unsafe = { ...state, snapshot: { hosts, groups: groups.map(g => ({ ...g, folderWorkspaceId: 'duplicate' })) } }
+  selectPanelWorkspace(unsafe, 'folder:duplicate')
+  assert.equal(unsafe.selectedGroupId, null)
+  const blocked = renderSectionsHtml(getVisibleSections(unsafe.snapshot, unsafe), unsafe)
+  assert.ok(!blocked.includes('data-open-group=') && blocked.includes('Orca 左侧'))
+  const offline = renderHostOptionsHtml(['empty', 'syncing', 'unreachable', 'unsupported'].map(catalogStatus =>
+    ({ catalogStatus, label: '测试', id: catalogStatus })), 'all')
+  for (const status of ['无群', '等待同步', '不可达', '版本受限']) assert.ok(offline.includes(status))
+})
+
+test('a custom draft upgrades a unique old ID without mutating saved data or selecting a namesake', () => {
+  const original = { id: 'custom', botIds: ['one', 'same', 'missing'] }
+  const soloBots = [{ host: 'local', id: 'one' }, { host: 'a', id: 'same' }, { host: 'b', id: 'same' }]
+  const draft = draftMemberships({ customGroups: [original], soloBots })
+  assert.deepEqual(draft[0].botIds, ['["local","one"]', 'same', 'missing'])
+  assert.deepEqual(original.botIds, ['one', 'same', 'missing'])
+})
+
+test('an empty first paint cannot swallow a populated snapshot delivered in the same turn', async () => {
+  const cache: Record<string, string> = {}
+  let count = 0
+  const fetch = createAvatarFetcher(cache, async () => {
+    count++
+    return { assets: { fresh: 'data:image/webp;base64,AAAA' } }
+  }, () => {})
+  await Promise.all([fetch({ updatedAt: 1 }), fetch({ updatedAt: 2, soloBots: [{ id: 'b', avatarKey: 'fresh' }] })])
+  assert.equal(count, 1)
+  assert.equal(cache.fresh, 'data:image/webp;base64,AAAA')
+})
+
+test('pinned groups and bots sort in fixed pin order in both list and grid views with pin marks, dividers and shared-bot isolation', () => {
+  const shared = { ...SAMPLE_SNAPSHOT.groups[0].bots[0], id: 'shared', name: '共享设计师', status: 'idle' }
+  const workingBot = { ...SAMPLE_SNAPSHOT.groups[0].bots[1], id: 'worker', name: '工作中开发', status: 'working' }
+  const soloA = { ...SAMPLE_SNAPSHOT.soloBots[0], id: 'solo-a', name: '独立甲', status: 'working' }
+  const soloB = { ...SAMPLE_SNAPSHOT.soloBots[0], id: 'solo-b', name: '独立乙', status: 'idle' }
+  const soloC = { ...SAMPLE_SNAPSHOT.soloBots[0], id: 'solo-c', name: '独立丙', status: 'idle' }
+  const groups = [
+    { ...SAMPLE_SNAPSHOT.groups[0], id: 'db:g1', groupId: 'g1', name: '群一', folderWorkspaceId: 'w1', bots: [workingBot, shared] },
+    { ...SAMPLE_SNAPSHOT.groups[0], id: 'db:g2', groupId: 'g2', name: '群二', folderWorkspaceId: 'w2', bots: [workingBot, shared] },
+    { id: 'custom:c1', name: '自定义组', icon: '📌', source: 'custom', host: 'local', botIds: ['shared'], bots: [shared] }
+  ]
+  const snapshot = {
+    ...SAMPLE_SNAPSHOT,
+    groups,
+    soloBots: [soloA, soloB, soloC],
+    pinnedTargets: {
+      groups: ['custom:c1', 'db:g2'],
+      bots: ['local::solo-c', 'local::shared', 'local::solo-b']
+    }
+  }
+
+  for (const view of ['list', 'grid']) {
+    const state = { ...createInitialPanelState(view), snapshot, loading: false }
+    const sections = getVisibleSections(snapshot, state)
+    // Groups ordered strictly by pinnedTargets.groups -> unpinned
+    assert.deepEqual(sections.map((s) => s.id), ['custom:c1', 'db:g2', 'db:g1', 'solo-bots'])
+    assert.deepEqual(sections.slice(0, 3).map((s) => s.pinned), [true, true, false])
+    // Inside db:g2 and db:g1, pinned idle shared bot comes ahead of unpinned working bot
+    assert.deepEqual(sections[1].bots.map((b: { id: string }) => b.id), ['shared', 'worker'])
+    assert.deepEqual(sections[2].bots.map((b: { id: string }) => b.id), ['shared', 'worker'])
+    // Inside solo-bots, pinned bots stay in exact pin order (solo-c then solo-b), ahead of working solo-a
+    assert.deepEqual(sections[3].bots.map((b: { id: string }) => b.id), ['solo-c', 'solo-b', 'solo-a'])
+
+    const html = renderSectionsHtml(sections, state)
+    assert.ok(html.includes('pin-mark'))
+    assert.ok(html.includes('pinned-divider'))
+    assert.ok(html.includes('data-ctx-group="custom:c1"'))
+    assert.ok(html.includes('data-ctx-group="db:g2"'))
+    // Solo header must not carry data-ctx-group
+    assert.equal(html.includes('data-ctx-group="solo-bots"'), false)
+    if (view === 'grid') {
+      assert.ok(html.includes('card-pin-mark'))
+      assert.ok(html.includes('pinned-divider grid-divider'))
+    }
+  }
 })

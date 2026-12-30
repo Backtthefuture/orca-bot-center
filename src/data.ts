@@ -10,8 +10,11 @@ import type {
   BotsSnapshot,
   CustomGroupConfig,
   HostNodeInfo,
-  StatusCounts
+  PinnedTargetsConfig,
+  StatusCounts,
+  UpdatePinnedTargetInput
 } from './protocol'
+import { plainLine } from './needs'
 
 export interface RawBotEntry {
   id: string
@@ -43,6 +46,10 @@ export interface WorktreeAgentRecord {
   displayName?: string | null
   activity?: { status?: string | null; title?: string | null } | null
   updatedAt?: number | null
+  orcaSessionId?: string | null
+  prompt?: string | null
+  lastAssistantMessage?: string | null
+  botLatestRequest?: { from?: string | null; text?: string | null } | null
 }
 
 export interface WorktreeRecord {
@@ -93,6 +100,9 @@ interface GroupMemberRef {
 export interface ParsedDbGroup {
   id: string
   rawId: string
+  origin?: 'sqlite' | 'paired'
+  unresolvedMembers?: number
+  freshUntil?: number
   name: string
   icon: string
   host: string
@@ -147,8 +157,8 @@ export function isBotGroupProxyChat(chat: { id?: string | null; lastAsked?: stri
 
 export function parseMascotId(avatar: string | null | undefined): string | null {
   if (!avatar || typeof avatar !== 'string') return null
-  const match = avatar.trim().match(/^mascot:([A-Za-z0-9_-]+)$/)
-  return match ? match[1] : null
+  const match = avatar.trim().match(/^mascot:([A-Za-z0-9_-]{1,64})$/)
+  return match && !/(?:^|[-_])(?:rim|cut)(?:[-_]|$)/i.test(match[1]) ? match[1] : null
 }
 
 export function isHexColor(value: string | null | undefined): value is string {
@@ -220,6 +230,7 @@ export function parseBotRosterJson(rawJson: string, scopedHost?: string): { bots
     const server = b.server && typeof b.server === 'object' ? (b.server as Record<string, unknown>) : null
     const remoteHost = server && typeof server.on === 'string' && server.on.trim() ? server.on.trim() : ''
     const remoteLabel = server && typeof server.name === 'string' && server.name.trim() ? server.name.trim() : remoteHost
+    if (b.server != null && (!remoteHost || remoteHost === 'local' || remoteHost.startsWith('-'))) continue
     const host = scopedHost || remoteHost || 'local'
     const hostLabel = scopedHost || (remoteHost ? remoteLabel : '本机')
     const chatsObj = b.chats && typeof b.chats === 'object' ? (b.chats as Record<string, unknown>) : null
@@ -437,7 +448,8 @@ export function parseBotChatsJson(rawJson: string): BotChatItem[] {
 
 export function parseDbBotGroups(
   rows: readonly DbBotGroupRow[],
-  sidebarRows: readonly DbBotGroupSidebarRow[] = []
+  sidebarRows: readonly DbBotGroupSidebarRow[] = [],
+  sourceHost = 'local'
 ): ParsedDbGroup[] {
   const sidebarByGroupId = new Map<string, { authorName: string | null; text: string | null; at: number | null }>()
   for (const sRow of sidebarRows) {
@@ -446,8 +458,7 @@ export function parseDbBotGroups(
       const parsed = JSON.parse(sRow.latest) as Record<string, unknown>
       if (!parsed || typeof parsed !== 'object') continue
       const authorName = typeof parsed.authorName === 'string' && parsed.authorName.trim() ? parsed.authorName.trim() : null
-      const rawText = typeof parsed.text === 'string' ? parsed.text.replace(/\s+/g, ' ').trim() : ''
-      const text = rawText ? rawText.slice(0, 120) : null
+      const text = plainLine(parsed.text, 120) || null
       const at = typeof parsed.at === 'number' && Number.isFinite(parsed.at) ? parsed.at : null
       sidebarByGroupId.set(sRow.group_id, { authorName, text, at })
     } catch {
@@ -472,7 +483,10 @@ export function parseDbBotGroups(
       (typeof rec.title === 'string' && rec.title.trim()) ||
       rawId
     const icon = typeof rec.icon === 'string' && rec.icon.trim() ? rec.icon.trim() : '👥'
-    const host = typeof rec.hostId === 'string' && rec.hostId.trim() ? rec.hostId.trim() : 'local'
+    // "local" is relative to the machine that owns this record.
+    if (rec.hostId && rec.hostId !== 'local' && rec.hostId !== sourceHost) continue
+    const host = sourceHost
+    let unresolvedMembers = 0
     const folder = typeof rec.folder === 'string' && rec.folder.trim() ? rec.folder.trim() : null
     const folderWorkspaceId =
       typeof rec.folderWorkspaceId === 'string' && rec.folderWorkspaceId.trim() ? rec.folderWorkspaceId.trim() : null
@@ -484,19 +498,26 @@ export function parseDbBotGroups(
       if (!Array.isArray(arr)) return
       for (const item of arr) {
         if (typeof item === 'string' && item.trim()) {
-          members.push({ key: item.trim(), host: defaultHost, remoteOnly })
+          if (remoteOnly) { unresolvedMembers++; continue }
+          members.push({ key: item.trim(), host: defaultHost, idOnly: host !== 'local' })
         } else if (item && typeof item === 'object') {
           const m = item as Record<string, unknown>
           const botId = typeof m.botId === 'string' && m.botId.trim() ? m.botId.trim() : ''
           const id = typeof m.id === 'string' && m.id.trim() ? m.id.trim() : ''
           const sessionId = typeof m.sessionId === 'string' && m.sessionId.trim() ? m.sessionId.trim() : ''
-          const mHost =
+          const recordHost =
             (typeof m.hostId === 'string' && m.hostId.trim()) ||
             (typeof m.host === 'string' && m.host.trim()) ||
             (typeof m.on === 'string' && m.on.trim()) ||
             (typeof m.environmentId === 'string' && m.environmentId.trim()) ||
             defaultHost
+          const mHost = recordHost === 'local' ? host : recordHost?.replace(/^runtime:/, '')
           const targetBotId = botId || id
+          if (remoteOnly && (sourceHost !== 'local' || !mHost || mHost === 'local' || !targetBotId)) {
+            unresolvedMembers++
+            continue
+          }
+          if (host !== 'local' && !targetBotId) { unresolvedMembers++; continue }
           const key = targetBotId || (typeof m.name === 'string' && m.name.trim()) ||
             (typeof m.bot === 'string' && m.bot.trim()) || (typeof m.botName === 'string' && m.botName.trim())
           if (key) members.push({ key, host: mHost, remoteOnly, idOnly: !!targetBotId })
@@ -518,7 +539,9 @@ export function parseDbBotGroups(
 
     const latest = sidebarByGroupId.get(rawId) ?? sidebarByGroupId.get(row.id)
     groups.push({
-      id: `db:${rawId}`,
+      id: host === 'local' ? `db:${rawId}` : JSON.stringify(['room', host, rawId]),
+      origin: host === 'local' ? 'sqlite' : 'paired',
+      unresolvedMembers,
       rawId,
       name,
       icon,
@@ -557,6 +580,60 @@ export function normalizeCustomGroups(raw: unknown): CustomGroupConfig[] {
   return result
 }
 
+function normalizeStringList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out
+}
+
+export function normalizePinnedTargets(raw: unknown): PinnedTargetsConfig {
+  if (!raw || typeof raw !== 'object') {
+    return { groups: [], bots: [] }
+  }
+  const obj = raw as Record<string, unknown>
+  return {
+    groups: normalizeStringList(obj.groups),
+    bots: normalizeStringList(obj.bots)
+  }
+}
+
+export function applyPinnedTargetAction(
+  current: PinnedTargetsConfig,
+  input: UpdatePinnedTargetInput
+): PinnedTargetsConfig {
+  const normalized = normalizePinnedTargets(current)
+  const key = typeof input?.key === 'string' ? input.key.trim() : ''
+  if (!key || (input?.kind !== 'group' && input?.kind !== 'bot')) return normalized
+
+  const list = input.kind === 'group' ? [...normalized.groups] : [...normalized.bots]
+  let updated = list
+  if (input.action === 'pin') {
+    if (!list.includes(key)) {
+      updated = [key, ...list]
+    }
+  } else if (input.action === 'unpin') {
+    updated = list.filter((item) => item !== key)
+  } else if (input.action === 'moveTop') {
+    updated = [key, ...list.filter((item) => item !== key)]
+  }
+
+  return input.kind === 'group'
+    ? { groups: updated, bots: normalized.bots }
+    : { groups: normalized.groups, bots: updated }
+}
+
+export function botPinKey(bot: { host?: string; id?: string; name?: string }): string {
+  return `${bot.host || 'local'}::${bot.id || bot.name || ''}`
+}
+
 function mapAgentStateToBotStatus(state: string | null | undefined): BotStatus | null {
   if (typeof state !== 'string' || !state) return null
   const s = state.toLowerCase()
@@ -586,7 +663,7 @@ export function inferBotStatus(
 
   const pickSessionTitle = (candidate: string | null | undefined, priority: number): void => {
     const trimmed = typeof candidate === 'string' ? candidate.trim() : ''
-    if (!trimmed || trimmed === bot.name || trimmed === 'Home Chat') return
+    if (!trimmed || trimmed === bot.name || trimmed === 'Home Chat' || trimmed === 'Home') return
     if (priority >= sessionTitlePriority) {
       sessionTitlePriority = priority
       activeSessionTitle = trimmed
@@ -644,6 +721,25 @@ export function inferBotStatus(
   return { status: inferred, unread, lastActivityAt, activeSessionTitle }
 }
 
+// Mail between agents and Orca's own prompts are not something the owner said.
+const MACHINE_TEXT = /^(?:─{2,}|\[Orca|You are |Orca restarted|Continue where you left off|<)/
+
+/** What was last asked and answered in the Bot's own chats, never in a shared room. */
+export function latestExchange(bot: RawBotEntry, worktrees: readonly WorktreeRecord[]): Pick<BotItem, 'lastAsked' | 'lastSaid'> {
+  let latest: WorktreeAgentRecord | null = null
+  for (const wt of worktrees) {
+    if (!matchesBotWorktree(bot, wt) || !Array.isArray(wt.agents)) continue
+    for (const agent of wt.agents) {
+      if (!agent || isGroupMemberProxySessionId(agent.orcaSessionId) || !(agent.lastAssistantMessage || agent.prompt)) continue
+      if (!latest || (agent.updatedAt ?? 0) > (latest.updatedAt ?? 0)) latest = agent
+    }
+  }
+  const request = latest?.botLatestRequest?.text ?? latest?.prompt
+  const lastAsked = typeof request === 'string' && !MACHINE_TEXT.test(request.trim()) ? plainLine(request, 100) : ''
+  const lastSaid = plainLine(latest?.lastAssistantMessage, 160)
+  return { ...(lastAsked ? { lastAsked } : {}), ...(lastSaid ? { lastSaid } : {}) }
+}
+
 export function countStatuses(bots: readonly BotItem[]): StatusCounts {
   const counts: StatusCounts = {
     all: bots.length,
@@ -658,8 +754,18 @@ export function countStatuses(bots: readonly BotItem[]): StatusCounts {
   return counts
 }
 
-export function sortBots(bots: BotItem[]): BotItem[] {
+export function sortBots(bots: BotItem[], pinnedBots?: readonly string[]): BotItem[] {
+  const pinnedOrder = pinnedBots && pinnedBots.length > 0
+    ? new Map(pinnedBots.map((key, index) => [key, index]))
+    : null
   return bots.sort((a, b) => {
+    if (pinnedOrder) {
+      const aPin = pinnedOrder.get(botPinKey(a))
+      const bPin = pinnedOrder.get(botPinKey(b))
+      if (aPin !== undefined && bPin !== undefined) return aPin - bPin
+      if (aPin !== undefined) return -1
+      if (bPin !== undefined) return 1
+    }
     const pDiff = STATUS_PRIORITY[b.status] - STATUS_PRIORITY[a.status]
     if (pDiff !== 0) return pDiff
     if (a.isRemote !== b.isRemote) return a.isRemote ? 1 : -1
@@ -667,16 +773,46 @@ export function sortBots(bots: BotItem[]): BotItem[] {
   })
 }
 
+export function sortGroupsByPinned(
+  groups: BotGroup[],
+  pinnedGroups?: readonly string[],
+  naturalOrder?: ReadonlyMap<string, number>
+): BotGroup[] {
+  const pinnedOrder = pinnedGroups && pinnedGroups.length > 0
+    ? new Map(pinnedGroups.map((key, index) => [key, index]))
+    : null
+  const indexed = groups.map((group, index) => ({
+    group,
+    naturalIndex: naturalOrder?.get(group.id) ?? index
+  }))
+  indexed.sort((a, b) => {
+    if (pinnedOrder) {
+      const aPin = pinnedOrder.get(a.group.id)
+      const bPin = pinnedOrder.get(b.group.id)
+      if (aPin !== undefined && bPin !== undefined) return aPin - bPin
+      if (aPin !== undefined) return -1
+      if (bPin !== undefined) return 1
+    }
+    return a.naturalIndex - b.naturalIndex
+  })
+  groups.splice(0, groups.length, ...indexed.map((entry) => entry.group))
+  return groups
+}
+
 // Each roster item is shared by every group containing it. Deduplicate within
 // this group only. Never let a stale UUID fall back to a different namesake.
-function resolveGroupMembers(items: BotItem[], refs: GroupMemberRef[], id: string, name: string): BotItem[] {
+function resolveGroupMembers(
+  items: BotItem[],
+  refs: GroupMemberRef[],
+  id: string,
+  name: string,
+  pinnedBots?: readonly string[]
+): BotItem[] {
   const members = new Set<BotItem>()
   for (const ref of refs) {
     let candidates = ref.remoteOnly ? items.filter((b) => b.isRemote) : items
     if (ref.host) {
-      const exact = candidates.filter((b) => b.host === ref.host)
-      candidates = exact.length || ref.host === 'local' ? exact :
-        candidates.filter((b) => b.isRemote && b.hostLabel === ref.host)
+      candidates = candidates.filter((b) => b.host === ref.host)
     }
     const matches = candidates.filter((b) => b.id === ref.key)
     if (!matches.length && !ref.idOnly) {
@@ -689,23 +825,51 @@ function resolveGroupMembers(items: BotItem[], refs: GroupMemberRef[], id: strin
     bot.groupIds.push(id)
     bot.groupNames.push(name)
   }
-  return sortBots([...members])
+  return sortBots([...members], pinnedBots)
+}
+
+export type NodeState = Pick<HostNodeInfo, 'label' | 'catalogStatus' | 'workspaceStatus' | 'rosterStatus' | 'routeUnavailable' | 'catalogNotice'>
+
+export function groupWorkspaceSafe(group: BotGroup, groups: BotGroup[], bots: BotItem[],
+  worktrees: readonly WorktreeRecord[], now: number): boolean {
+  const workspace = normalizeFolderWorkspaceSelector(group.folderWorkspaceId)
+  const host = group.host || 'local'
+  if (group.source !== 'db' || !workspace || !group.groupId || isGroupMemberProxySessionId(group.groupId) ||
+    (group.catalogStatus && group.catalogStatus !== 'ready') ||
+    (group.freshUntil !== undefined && group.freshUntil <= now) ||
+    groups.some(g => g !== group && (g.id === group.id || normalizeFolderWorkspaceSelector(g.folderWorkspaceId) === workspace ||
+      (g.groupId === group.groupId && (g.host || 'local') === host))) ||
+    bots.some(b => normalizeFolderWorkspaceSelector(b.folderWorkspaceId) === workspace)) return false
+  const rows = worktrees.filter(w => normalizeFolderWorkspaceSelector(w.folderWorkspaceId ?? w.worktreeId) === workspace)
+  if (rows.length !== 1) return host === 'local' && !rows.length
+  const row = rows[0]
+  return (!row.sourceHost || row.sourceHost === host) && !row.botHome && !row.bot && !row.botId &&
+    !row.isArchived && !row.addressUnavailable && row.address !== null &&
+    (!row.workspaceKind || row.workspaceKind === 'folder-workspace') &&
+    (!row.worktreeId || normalizeFolderWorkspaceSelector(row.worktreeId) === workspace) &&
+    (!row.environment?.id || row.environment.id === host) &&
+    (!row.hostId || row.hostId === 'local' || row.hostId === `runtime:${host}`) &&
+    (!row.address || (row.address.worktree === workspace && (!row.address.environment || row.address.environment === host)))
 }
 
 export function buildBotsSnapshot(params: {
   rawBots: readonly RawBotEntry[]
   localMetaById: ReadonlyMap<string, LocalBotMeta>
   localMetaByName: ReadonlyMap<string, LocalBotMeta>
+  pairedMeta?: ReadonlyMap<string, ReadonlyMap<string, LocalBotMeta>>
+  nodeStates?: ReadonlyMap<string, NodeState>
   avatarAssets?: ReadonlyMap<string, string> | Record<string, string>
   worktrees: readonly WorktreeRecord[]
   liveSignals: readonly LiveAgentSignal[]
   dbGroups: readonly ParsedDbGroup[]
   customGroups: readonly CustomGroupConfig[]
+  pinnedTargets?: PinnedTargetsConfig
   unreachableHosts?: readonly string[]
   warnings?: readonly string[]
   now?: number
 }): BotsSnapshot {
   const { rawBots, localMetaById, localMetaByName, worktrees, liveSignals, dbGroups, customGroups } = params
+  const pinnedTargets = normalizePinnedTargets(params.pinnedTargets)
   const unreachableSet = new Set(
     (params.unreachableHosts ?? []).map((h) => h.trim()).filter((h) => h.length > 0 && h !== 'local')
   )
@@ -718,7 +882,9 @@ export function buildBotsSnapshot(params: {
 
   const roster = new Map(rawBots.map((b) => [JSON.stringify([b.host, b.id]), b]))
   const items: BotItem[] = [...roster.values()].map((raw) => {
-    const meta = raw.host === 'local' ? localMetaById.get(raw.id) ?? localMetaByName.get(raw.name) : undefined
+    const meta = raw.host === 'local'
+      ? localMetaById.get(raw.id) ?? (raw.id.startsWith('name:') ? localMetaByName.get(raw.name) : undefined)
+      : params.pairedMeta?.get(raw.host)?.get(raw.id)
     const avatar = meta?.avatar ?? null
     const agent = raw.agent !== 'unknown' ? raw.agent : meta?.agent ?? 'unknown'
     const { emoji, accentColor } = deriveBotVisual(raw.name, avatar, raw.specialty)
@@ -731,7 +897,7 @@ export function buildBotsSnapshot(params: {
     const folderWorkspaceId = hostUnreachable || ambiguous ? null : findBotHomeFolderWorkspaceId(raw, worktrees)
 
     let avatarKey: string | null = null
-    if (meta?.avatarDataUrl) {
+    if (!isRemote && meta?.avatarDataUrl) {
       avatarKey = meta.avatarKey || `custom:${raw.id}`
       usedAvatarAssets[avatarKey] = meta.avatarDataUrl
     } else if (avatar) {
@@ -739,11 +905,11 @@ export function buildBotsSnapshot(params: {
       if (mascotId) {
         const key = `mascot:${mascotId}`
         const assetUrl = lookupAsset(key)
-        if (assetUrl) {
-          avatarKey = key
-          usedAvatarAssets[key] = assetUrl
-        }
-      } else if (avatar.startsWith('data:image/')) {
+        avatarKey = key
+        if (assetUrl) usedAvatarAssets[key] = assetUrl
+      } else if (avatar.startsWith('upload:') && meta?.avatarKey) {
+        avatarKey = meta.avatarKey
+      } else if (!isRemote && avatar.startsWith('data:image/')) {
         avatarKey = `custom:${raw.id}`
         usedAvatarAssets[avatarKey] = avatar
       }
@@ -761,11 +927,12 @@ export function buildBotsSnapshot(params: {
       shortName: deriveShortName(raw.name),
       agent,
       // Inline images travel once in avatarAssets, never inside each membership.
-      avatar: avatar?.startsWith('data:image/') ? null : avatar,
+      avatar: avatar && (avatarKey?.startsWith('mascot:') || avatar.startsWith('upload:') || /^\p{Extended_Pictographic}/u.test(avatar)) ? avatar : null,
       avatarKey,
       avatarColor,
-      emoji,
+      emoji: avatar && /^\p{Extended_Pictographic}/u.test(avatar) ? avatar : emoji,
       accentColor,
+      catalogStatus: params.nodeStates?.get(raw.host)?.catalogStatus,
       specialty: raw.specialty,
       paused: raw.paused,
       host: raw.host,
@@ -781,7 +948,9 @@ export function buildBotsSnapshot(params: {
       groupNames: [],
       folderWorkspaceId,
       hostUnreachable,
-      ...(activeSessionTitle ? { activeSessionTitle } : {})
+      ...(params.nodeStates?.get(raw.host)?.routeUnavailable ? { routeUnavailable: true } : {}),
+      ...(activeSessionTitle ? { activeSessionTitle } : {}),
+      ...latestExchange(raw, worktrees)
     }
   })
 
@@ -789,13 +958,13 @@ export function buildBotsSnapshot(params: {
 
   // Custom sections are independent of one another and of Orca's shared rooms.
   for (const cg of customGroups) {
-    // Older preferences use bare IDs. The manager qualifies an ID only if it
-    // occurs on multiple nodes, using the same (host, id) key as the roster.
+    // Older preferences use bare IDs. Accept one only if unique. New choices
+    // use the same (host, id) key as the roster.
     const refs = cg.botIds.map((key) => {
       const scoped = roster.get(key)
-      return scoped ? { key: scoped.id, host: scoped.host, idOnly: true } : { key }
+      return scoped ? { key: scoped.id, host: scoped.host, idOnly: true } : { key, idOnly: true }
     })
-    const members = resolveGroupMembers(items, refs, cg.id, cg.name)
+    const members = resolveGroupMembers(items, refs, cg.id, cg.name, pinnedTargets.bots)
     groups.push({
       id: cg.id,
       name: cg.name,
@@ -809,8 +978,8 @@ export function buildBotsSnapshot(params: {
   }
 
   for (const dg of dbGroups) {
-    const refs = dg.members ?? dg.memberKeys.map((key) => ({ key }))
-    const members = resolveGroupMembers(items, refs, dg.id, dg.name)
+    const refs = dg.members ?? dg.memberKeys.map((key) => ({ key, host: dg.host, idOnly: dg.host !== 'local' }))
+    const members = resolveGroupMembers(items, refs, dg.id, dg.name, pinnedTargets.bots)
     groups.push({
       id: dg.id,
       name: dg.name,
@@ -821,17 +990,30 @@ export function buildBotsSnapshot(params: {
       counts: countStatuses(members),
       groupId: dg.rawId,
       host: dg.host,
+      hostLabel: params.nodeStates?.get(dg.host)?.label ?? (dg.host === 'local' ? '本机' : dg.host),
+      origin: dg.origin ?? (dg.host === 'local' ? 'sqlite' : 'paired'),
+      unresolvedMembers: dg.unresolvedMembers,
+      freshUntil: dg.freshUntil,
+      catalogStatus: params.nodeStates?.get(dg.host)?.catalogStatus ?? (dg.host === 'local' ? 'ready' : 'syncing'),
       folder: dg.folder,
       folderWorkspaceId: dg.folderWorkspaceId,
       memberSessions: dg.memberSessions,
-      canOpenGroupChat: Boolean(dg.folderWorkspaceId),
+      canOpenGroupChat: false,
       latestPreview: dg.latestPreview,
       latestAuthor: dg.latestAuthor,
       lastActivityAt: dg.lastActivityAt
     })
   }
 
-  const soloBots = sortBots(items.filter((b) => !b.groupIds.length))
+  for (const g of groups) {
+    const node = params.nodeStates?.get(g.host || 'local')
+    g.canOpenGroupChat = !node?.routeUnavailable && !unreachableSet.has(g.host || 'local') && (!node || node.rosterStatus === 'ready') &&
+      node?.workspaceStatus !== 'unavailable' &&
+      (g.host === 'local' || (node?.workspaceStatus === 'ready' && !!g.freshUntil)) &&
+      groupWorkspaceSafe(g, groups, items, worktrees, params.now ?? Date.now())
+  }
+  sortGroupsByPinned(groups, pinnedTargets.groups)
+  const soloBots = sortBots(items.filter((b) => !b.groupIds.length), pinnedTargets.bots)
 
   // Host summary list
   const hostMap = new Map<string, HostNodeInfo>()
@@ -863,6 +1045,13 @@ export function buildBotsSnapshot(params: {
       })
     }
   }
+  for (const [id, state] of params.nodeStates ?? []) {
+    const existing = hostMap.get(id)
+    if (existing) Object.assign(existing, state)
+    else if (id !== 'local' || dbGroups.some(g => g.host === id)) {
+      hostMap.set(id, { ...state, id, count: 0, isRemote: id !== 'local' })
+    }
+  }
   const hosts = Array.from(hostMap.values()).sort((a, b) => {
     if (a.isRemote !== b.isRemote) return a.isRemote ? 1 : -1
     return a.label.localeCompare(b.label, 'zh-CN')
@@ -872,6 +1061,10 @@ export function buildBotsSnapshot(params: {
     groups,
     soloBots,
     customGroups: customGroups.map((g) => ({ ...g, botIds: [...g.botIds] })),
+    pinnedTargets: {
+      groups: [...pinnedTargets.groups],
+      bots: [...pinnedTargets.bots]
+    },
     avatarAssets: usedAvatarAssets,
     hosts,
     unreachableHosts: Array.from(unreachableSet),
@@ -881,12 +1074,20 @@ export function buildBotsSnapshot(params: {
   }
 }
 
-export function formatStatusBarSummary(counts: StatusCounts): {
+export function formatStatusBarSummary(counts: StatusCounts, questions = 0): {
   text: string
   tone: 'neutral' | 'success' | 'warning'
   tooltip: string
 } {
-  const tooltip = `Bot 指挥台：共 ${counts.all} 个 Bot（${counts.waiting} 等你处理，${counts.working} 工作中，${counts.idle} 空闲，${counts.paused} 已暂停）`
+  const tooltip = `Bot 指挥台：共 ${counts.all} 个 Bot（${counts.waiting} 等你处理，${counts.working} 工作中，${counts.idle} 空闲，${counts.paused} 已暂停）${questions ? `\n近 24 小时有 ${questions} 件事等你拍板` : ''}`
+  if (questions > 0) {
+    const total = questions + counts.waiting
+    return {
+      text: `${total} 件等你${counts.working > 0 ? ` · ${counts.working} 运行` : ''}`,
+      tone: 'warning',
+      tooltip
+    }
+  }
   if (counts.waiting > 0 && counts.working > 0) {
     return {
       text: `${counts.waiting} 等你 · ${counts.working} 运行`,

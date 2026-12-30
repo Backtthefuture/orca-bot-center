@@ -38,6 +38,24 @@
   --bcc-group-accent-hover: rgba(99, 102, 241, 0.1);
   --bcc-group-accent-border: rgba(99, 102, 241, 0.38);
   --bcc-group-tag-fg: #a5b4fc;
+  --bcc-pin-accent: #f0c36d;
+  --bcc-pin-bg: rgba(240, 195, 109, 0.12);
+  --bcc-pin-border: rgba(240, 195, 109, 0.34);
+}
+
+/* Theme tokens for the pieces shared with the companion window (desk.css). */
+:root {
+  --dk-text: var(--bcc-text);
+  --dk-mut: var(--bcc-muted);
+  --dk-line: var(--bcc-border);
+  --dk-card: var(--bcc-surface-2);
+  --dk-hover: var(--bcc-hover);
+  --dk-sel: var(--bcc-selected-bg);
+  --dk-tag: var(--bcc-remote-bg);
+  --dk-brand: var(--bcc-group-tag-fg);
+  --dk-warn: var(--bcc-waiting-fg);
+  --dk-warnbg: var(--bcc-waiting-bg);
+  --dk-font: var(--bcc-font);
 }
 
 html.light,
@@ -54,6 +72,9 @@ html[data-theme="light"] {
   --bcc-group-accent-hover: rgba(79, 70, 229, 0.08);
   --bcc-group-accent-border: rgba(79, 70, 229, 0.32);
   --bcc-group-tag-fg: #4338ca;
+  --bcc-pin-accent: #b4690e;
+  --bcc-pin-bg: rgba(180, 105, 14, 0.10);
+  --bcc-pin-border: rgba(180, 105, 14, 0.32);
 }
 
 html,
@@ -89,6 +110,7 @@ body {
 
 .panel-top-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
@@ -98,7 +120,7 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-width: 0;
+  flex-shrink: 0;
 }
 
 .panel-title {
@@ -694,6 +716,77 @@ body {
   min-width: 0;
 }
 
+.node-badge {
+  display: inline-block;
+  vertical-align: baseline;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bcc-remote-bg);
+  color: var(--bcc-remote-fg);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.float-notice.hidden { display: none; }
+
+.float-notice {
+  flex: none;
+  padding: 7px 12px;
+  color: var(--bcc-text);
+  background: var(--bcc-group-accent-soft);
+  font-size: 11px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.float-notice button {
+  margin-left: 6px;
+  padding: 2px 9px;
+  border: 1px solid var(--bcc-group-accent-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--bcc-group-tag-fg);
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Missing build tools. The rest of this sidebar keeps working below it. */
+.float-notice.guide {
+  margin: 8px 10px 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--bcc-group-accent-border);
+  border-radius: 9px;
+}
+
+.float-notice.guide code {
+  display: block;
+  margin: 7px 0 5px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bcc-group-accent-soft);
+  font: 11.5px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  user-select: text;
+}
+
+.float-notice.guide button { margin: 0 10px 0 0; }
+
+.catalog-notice.hidden { display: none; }
+
+.catalog-notice {
+  flex: none;
+  padding: 5px 12px;
+  color: var(--bcc-text);
+  background: rgba(245, 158, 11, 0.16);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.catalog-notice div {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .group-preview {
   font-size: 10.5px;
   color: var(--bcc-muted);
@@ -855,25 +948,36 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Give badges and chat actions their own row, including in narrow grids. */
+.card-tools {
+  display: none;
+}
+
+.bot-grid:has(.remote-tag, .chat-count-btn, .card-pin-mark) .bot-card {
+  padding-top: 4px;
+}
+
+.bot-grid:has(.remote-tag, .chat-count-btn, .card-pin-mark) .card-tools {
+  width: 100%;
+  min-height: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+
 .remote-tag {
-  position: absolute;
-  top: 4px;
-  left: 4px;
   font-size: 9px;
   color: var(--bcc-remote-fg);
   background: var(--bcc-remote-bg);
   padding: 0 4px;
   border-radius: 3px;
-  max-width: 44px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .chat-count-btn {
-  position: absolute;
-  top: 4px;
-  right: 4px;
+  margin-left: auto;
   border: none;
   font-size: 9.5px;
   color: var(--bcc-muted);
@@ -959,6 +1063,8 @@ body {
 }
 
 .row-remote {
+  max-width: 50%;
+  overflow-wrap: anywhere;
   font-size: 9.5px;
   color: var(--bcc-remote-fg);
   background: var(--bcc-remote-bg);
@@ -1110,3 +1216,158 @@ body {
 .toast.error {
   border-color: rgba(239, 68, 68, 0.55);
 }
+
+/* Pinned indicators, divider & right-click context menu */
+.pin-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bcc-pin-accent);
+  flex-shrink: 0;
+  opacity: 0.92;
+}
+
+.pin-svg {
+  width: 11px;
+  height: 11px;
+  display: block;
+}
+
+.card-pin-mark {
+  margin-right: 2px;
+}
+
+.group-header-a.pinned,
+.group-header.pinned {
+  border: 1px solid var(--bcc-pin-border);
+  box-shadow: inset 2px 0 0 var(--bcc-pin-accent);
+}
+
+.group-header-a.pinned.selected {
+  border-color: var(--bcc-group-accent);
+}
+
+.bot-row.pinned,
+.bot-card.pinned {
+  border-color: var(--bcc-pin-border);
+  box-shadow: inset 2px 0 0 var(--bcc-pin-accent);
+}
+
+.bot-row.pinned.selected,
+.bot-card.pinned.selected {
+  border-color: var(--bcc-primary);
+}
+
+.pinned-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 2px;
+  color: var(--bcc-muted);
+  font-size: 9.5px;
+  letter-spacing: 0.2px;
+  opacity: 0.78;
+}
+
+.pinned-divider::before,
+.pinned-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--bcc-border);
+}
+
+.pinned-divider.grid-divider {
+  grid-column: 1 / -1;
+  margin: 2px 0;
+}
+
+.ctx-menu {
+  position: fixed;
+  min-width: 148px;
+  max-width: 210px;
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--bcc-bg);
+  border: 1px solid var(--bcc-input-border);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 40;
+}
+
+.ctx-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--bcc-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 6px 8px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.ctx-item:hover {
+  background: var(--bcc-hover);
+}
+
+.ctx-item.primary {
+  color: var(--bcc-pin-accent);
+  font-weight: 600;
+}
+
+.ctx-item.primary:hover {
+  background: var(--bcc-pin-bg);
+}
+
+.ctx-ic {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--bcc-border);
+}
+
+/* Views */
+.bot-tools {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+.bot-tools.hidden { display: none; }
+.bot-tools .view-switch { flex-shrink: 0; }
+.panel-scroll .dk-title { margin-top: 0; }
+.panel-scroll .dk-more { margin: 0; }
+.home-groups { display: flex; flex-direction: column; gap: 4px; }
+.need-avatar { width: 24px; height: 24px; font-size: 12px; }
+.bot-row:focus-visible { outline: 2px solid var(--dk-brand); outline-offset: -1px; }
+.bot-row.picked { border-color: var(--dk-brand); background: var(--bcc-selected-bg); }
+.dk-hint.warn { color: var(--dk-warn); }
+.group-header-a > .dk-eye { right: 6px; }
+.group-header-a { min-height: 38px; }
+
+/* The row itself opens the room. Its label only earns the space when wide. */
+@media (max-width: 460px) {
+  .group-open-area .enter-chat-tag:not(.sidebar-hint-tag) { display: none; }
+}
+
+.host-name-row { display: flex; align-items: center; gap: 6px; font-size: 11.5px; }
+.host-name-row span { flex: 0 1 42%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
+/* The tabs above already answer these two. */
+.bot-tools [data-status="waiting"],
+.bot-tools [data-status="working"] { display: none; }

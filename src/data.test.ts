@@ -1,5 +1,12 @@
 import { assert, test } from 'orca/testing'
-import { buildBotsSnapshot, parseDbBotGroups, type RawBotEntry } from './data'
+import {
+  applyPinnedTargetAction,
+  buildBotsSnapshot,
+  normalizePinnedTargets,
+  parseDbBotGroups,
+  parseMascotId,
+  type RawBotEntry
+} from './data'
 
 function bot(id: string, name: string, host = 'local'): RawBotEntry {
   return { id, name, host, hostLabel: host, agent: 'codex', specialty: '', paused: false,
@@ -64,8 +71,9 @@ test('member identity is scoped to the node and a stale UUID never claims a name
   assert.deepEqual(here.bots.map((b) => b.host), ['local'])
   assert.deepEqual(there.bots.map((b) => b.host), ['peer'])
   assert.equal(there.bots[0].avatar, null)
-  assert.deepEqual(both.bots.map((b) => b.host), ['local', 'peer'])
-  assert.equal(both.counts.working, 1)
+  assert.deepEqual(both.bots.map((b) => b.host), ['local'])
+  assert.equal(both.unresolvedMembers, 1) // unqualified remote IDs are not common host identities
+  assert.equal(both.counts.working, 0)
   assert.equal(both.counts.waiting, 1)
   assert.equal(stale.bots.length, 0)
   assert.deepEqual(snapshot.soloBots.map((b) => b.id), ['solo'])
@@ -83,4 +91,97 @@ test('qualified custom choices preserve the selected host and inline images stay
   assert.deepEqual(snapshot.soloBots.map((b) => b.host), ['peer'])
   assert.equal(snapshot.avatarAssets['custom:b'], 'data:image/png;base64,AAAA')
   assert.equal(JSON.stringify(snapshot.groups).includes('data:image/'), false)
+})
+
+test('the source host owns implicit and explicit local members, custom groups keep scoped selection and same-named rooms coexist', () => {
+  const record = JSON.stringify({ id: 'shared', name: '同名群', hostId: 'local',
+    members: [{ botId: 'id' }, { botId: 'explicit', hostId: 'local', sessionId: 'bot-group-member-x' }],
+    folderWorkspaceId: 'room' })
+  const groups = ['local', 'studio', 'mini'].flatMap(host => parseDbBotGroups([{ id: 'shared', record }],
+    [{ group_id: 'shared', latest: JSON.stringify({ text: 'from-' + host }) }], host))
+  const snapshot = buildBotsSnapshot({
+    rawBots: ['local', 'studio', 'mini'].flatMap(host => [bot('id', '相同', host), bot('explicit', '另一个', host)]),
+    localMetaById: new Map(), localMetaByName: new Map(),
+    customGroups: [{ id: 'custom', name: '常用', icon: '', botIds: ['id', JSON.stringify(['studio', 'explicit'])] }],
+    dbGroups: groups, worktrees: [], liveSignals: []
+  })
+  assert.deepEqual(snapshot.groups[0].botIds, ['explicit'])
+  assert.equal(snapshot.groups[0].bots[0].host, 'studio')
+  assert.equal(snapshot.groups[1].id, 'db:shared')
+  assert.equal(snapshot.groups[2].memberSessions?.[0].host, 'studio')
+  assert.equal(new Set(snapshot.groups.map(g => g.id)).size, 4)
+  for (const g of snapshot.groups.slice(1)) {
+    assert.deepEqual(g.bots.map(m => m.host), [g.host, g.host])
+    assert.equal(g.latestPreview, 'from-' + g.host)
+    assert.equal(g.canOpenGroupChat, false)
+  }
+})
+
+test('mascot keys name the base portrait only and reject layers, paths and URLs', () => {
+  assert.equal(parseMascotId('mascot:B1'), 'B1')
+  for (const key of ['mascot:B1-rim', 'mascot:B1-cut-layer', 'mascot:../../B1', 'mascot:B1.webp', 'https://example.invalid']) {
+    assert.equal(parseMascotId(key), null)
+  }
+})
+
+test('pinnedTargets normalizes, deduplicates, applies pin/unpin/moveTop and retains offline keys without loss', () => {
+  assert.deepEqual(normalizePinnedTargets(null), { groups: [], bots: [] })
+  assert.deepEqual(
+    normalizePinnedTargets({
+      groups: [' db:a ', '', 'db:a', 123, 'db:b'],
+      bots: ['local::b1', '  ', 'local::b1', 'peer::b2']
+    }),
+    { groups: ['db:a', 'db:b'], bots: ['local::b1', 'peer::b2'] }
+  )
+
+  let state = normalizePinnedTargets(undefined)
+  state = applyPinnedTargetAction(state, { kind: 'group', key: 'db:g1', action: 'pin' })
+  state = applyPinnedTargetAction(state, { kind: 'group', key: 'db:g2', action: 'pin' })
+  assert.deepEqual(state.groups, ['db:g2', 'db:g1'])
+  // Re-pinning an existing key preserves its current position
+  state = applyPinnedTargetAction(state, { kind: 'group', key: 'db:g1', action: 'pin' })
+  assert.deepEqual(state.groups, ['db:g2', 'db:g1'])
+  // moveTop moves an existing key to index 0
+  state = applyPinnedTargetAction(state, { kind: 'group', key: 'db:g1', action: 'moveTop' })
+  assert.deepEqual(state.groups, ['db:g1', 'db:g2'])
+  // unpin removes only that key
+  state = applyPinnedTargetAction(state, { kind: 'group', key: 'db:g1', action: 'unpin' })
+  assert.deepEqual(state.groups, ['db:g2'])
+
+  // Snapshot preserves offline/missing pinned keys verbatim and sorts present items by pinned order
+  const offlineGroupKey = JSON.stringify(['room', 'offline-node', 'g-offline'])
+  const offlineBotKey = 'offline-node::ghost-bot'
+  const dbGroups = parseDbBotGroups([
+    { id: 'alpha', record: JSON.stringify({ name: '甲组', members: ['b1', 'b2'] }) },
+    { id: 'beta', record: JSON.stringify({ name: '乙组', members: [] }) }
+  ])
+  const snapshot = buildBotsSnapshot({
+    rawBots: [
+      bot('b1', '工作中Bot'),
+      bot('b2', '空闲Bot'),
+      bot('s1', '独立工作Bot'),
+      bot('s2', '独立空闲Bot')
+    ],
+    localMetaById: new Map(),
+    localMetaByName: new Map(),
+    worktrees: [],
+    liveSignals: [
+      { title: '工作中Bot', state: 'working' },
+      { title: '独立工作Bot', state: 'working' }
+    ],
+    dbGroups,
+    customGroups: [],
+    pinnedTargets: {
+      groups: [offlineGroupKey, 'db:beta'],
+      bots: [offlineBotKey, 'local::s2', 'local::b2']
+    }
+  })
+  assert.deepEqual(snapshot.pinnedTargets, {
+    groups: [offlineGroupKey, 'db:beta'],
+    bots: [offlineBotKey, 'local::s2', 'local::b2']
+  })
+  assert.deepEqual(snapshot.groups.map((g) => g.id), ['db:beta', 'db:alpha'])
+  // Idle pinned bot stays ahead of working unpinned bot inside group & solo
+  assert.deepEqual(snapshot.groups[1].bots.map((b) => b.id), ['b2', 'b1'])
+  assert.deepEqual(snapshot.soloBots.map((b) => b.id), ['s2', 's1'])
 })

@@ -1,5 +1,5 @@
 // Automated tests for Bot Command Center worker & data parsing logic.
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -16,8 +16,11 @@ import {
   parseUnreachableHostsJson,
   type WorktreeRecord
 } from './data'
-import { activateWithDeps, deactivate, readLocalIdentities, type WorkerDeps } from './main'
-import { createInitialPanelState, getAllBotsFromSnapshot, getVisibleSections } from './panel-core.js'
+import type { BotItem } from './protocol'
+import { PairedCatalog, type Environment } from './orca-catalog'
+import { activateWithDeps, deactivate, readLocalIdentities, restoreRoster, type WorkerDeps } from './main'
+import { FIRST_BUILD, FloatBuildError, INSTALL_TOOLS } from './float-build'
+import { createAvatarFetcher, resolveBotAvatarUrl, createInitialPanelState, getAllBotsFromSnapshot, getVisibleSections } from './panel-core.js'
 import { getGroups, getMiniItems, getNodeSummary, getOtherBots, searchTargets } from '../float/web/core.mjs'
 
 const pairedHost = '192.0.2.42'
@@ -47,7 +50,7 @@ function cliJson(result: unknown): string {
   return JSON.stringify({ ok: true, result })
 }
 
-async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli'], overrides: Partial<WorkerDeps> = {}) {
+async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli'], overrides: Partial<WorkerDeps> = {}, storage = {}) {
   return mountWorker({
     default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
       enablePolling: false,
@@ -61,13 +64,127 @@ async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli'], override
     }),
     deactivate
   }, {
-    host: mockHost({ results: {
+    host: mockHost({ storage, results: {
       'agents.list': { agents: [] },
       'statusBar.update': { ok: true },
       'workspace.open': { opened: true }
     } })
   })
 }
+
+test('wing actions reach only commands.run after authentication and never expose internal host errors', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bcc-wing-'))
+  const file = join(dir, 'bridge.json')
+  const worker = await mountRoutingWorker(async () => cliJson({ bots: [], worktrees: [] }),
+    { enableLocalBridge: true, bridgeDiscoveryFile: file })
+  try {
+    let discovery = ''
+    for (let i = 0; !discovery && i < 100; i++) {
+      discovery = await readFile(file, 'utf8').catch(() => '')
+      if (!discovery) await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const { port, token } = JSON.parse(discovery)
+    const post = (action: string, bearer = token) => fetch('http://127.0.0.1:' + port + '/orca-command', {
+      method: 'POST', headers: { Authorization: 'Bearer ' + bearer }, body: JSON.stringify({ action })
+    })
+    worker.host.respond('commands.run', { ran: true })
+    assert.equal((await post('view.tasks', 'invalid')).status, 401)
+    assert.equal((await post('workspace.rename')).status, 400)
+    assert.deepEqual(worker.host.callsOf('commands.run'), [])
+    const actions = ['sidebar.left.toggle', 'view.tasks', 'sidebar.search.toggle']
+    for (const action of actions) assert.deepEqual(await (await post(action)).json(), { ok: true, action })
+    assert.deepEqual(worker.host.callsOf('commands.run'), actions.map(action => ({ action })))
+    worker.host.respond('commands.run', () => { throw new Error('/private/internal') })
+    const failure = await (await post('sidebar.left.toggle')).json() as { ok: boolean; message: string }
+    assert.equal(failure.ok, false)
+    assert.ok(failure.message && !failure.message.includes('/private/internal'))
+    assert.equal(worker.host.callsOf('commands.run').length, 4)
+  } finally {
+    await worker.deactivate()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('status bar refresh retains the original summary with no bridge or launcher', async () => {
+  const worker = await mountRoutingWorker(async args => cliJson(args[1] === 'list'
+    ? { bots: [localBot] } : { worktrees: [] }), { enableLocalBridge: false })
+  try {
+    assert.equal(await worker.command('bot-command-center.refresh'), '已刷新 Bot 指挥台：共 1 个 Bot（0 等你处理，0 工作中）')
+    const status = worker.host.callsOf('statusBar.update').at(-1) as { id: string; tooltip: string }
+    assert.equal(status.id, 'bot-status-summary')
+    assert.ok(status.tooltip.includes('点击唤起小窗并刷新') && status.tooltip.includes('共 1 个 Bot'))
+    assert.ok(!worker.posts.some(p => p.event === 'bots.floatWindowChanged'))
+  } finally { await worker.deactivate() }
+})
+
+test('status bar starts one cold launch shared with the sidebar without blocking refresh, even on failure', async () => {
+  let launches = 0
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const worker = await mountRoutingWorker(async args => cliJson(args[1] === 'list'
+    ? { bots: [localBot] } : { worktrees: [] }), {
+    findFloatApp: async () => '/fixture.app',
+    launchFloatApp: async (args) => {
+      assert.deepEqual(args, ['--mode', 'float'])
+      launches++
+      await gate
+      throw new Error('launch failed')
+    }
+  })
+  try {
+    const summary = await worker.command('bot-command-center.refresh')
+    assert.ok(String(summary).includes('共 1 个 Bot'))
+    assert.equal(launches, 1)
+    const sidebar = worker.request('bots.openFloatWindow').catch(() => null)
+    release()
+    await sidebar
+    assert.equal(launches, 1)
+    assert.equal((await worker.request('bots.floatWindowStatus')).phase, 'failed')
+    assert.ok(worker.posts.some(p => p.event === 'bots.updated'))
+  } finally { release(); await worker.deactivate() }
+})
+
+test('status bar sends SSE expand before the refreshed snapshot and skips cold launch for a connected panel', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bcc-status-bar-'))
+  const file = join(dir, 'bridge.json')
+  let lookups = 0
+  const worker = await mountRoutingWorker(async args => cliJson(args[1] === 'list'
+    ? { bots: [localBot] } : { worktrees: [] }), {
+    enableLocalBridge: true, bridgeDiscoveryFile: file,
+    findFloatApp: async () => { lookups++; return '/fixture.app' },
+    launchFloatApp: async () => ({ ok: false })
+  })
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 5000)
+  try {
+    let discovery = ''
+    for (let i = 0; !discovery && i < 100; i++) {
+      discovery = await readFile(file, 'utf8').catch(() => '')
+      if (!discovery) await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    const { port, token } = JSON.parse(discovery)
+    const response = await fetch(`http://127.0.0.1:${port}/events?client=float`, {
+      headers: { Authorization: 'Bearer ' + token }, signal: controller.signal
+    })
+    const reader = response.body!.getReader()
+    assert.ok(String(await worker.command('bot-command-center.refresh')).includes('共 1 个 Bot'))
+    const decoder = new TextDecoder()
+    let events = ''
+    while (!events.includes('event: snapshot')) {
+      const part = await reader.read()
+      assert.ok(!part.done)
+      events += decoder.decode(part.value, { stream: true })
+    }
+    assert.ok(events.includes('event: control\ndata: {"action":"expand"}'))
+    assert.ok(events.indexOf('event: control') < events.indexOf('event: snapshot'))
+    assert.equal(lookups, 0)
+  } finally {
+    clearTimeout(timeout)
+    controller.abort()
+    await worker.deactivate()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
 
 test('reports missing CLI, read error and confirmed empty roster separately, then recovers on refresh', async () => {
   const marker = '/private/example/secret'
@@ -94,7 +211,7 @@ test('reports missing CLI, read error and confirmed empty roster separately, the
     assert.equal(failed.rosterError?.code, 'read_failed')
     assert.ok(failed.rosterError?.message.includes('刷新'))
     assert.ok(status().text.includes('失败'))
-    assert.equal(status().tooltip, failed.rosterError?.message)
+    assert.equal(status().tooltip, 'Bot 指挥台：点击唤起小窗并刷新\n' + failed.rosterError?.message)
     assert.equal(JSON.stringify(failed).includes(marker), false)
   }
   fault = null
@@ -109,6 +226,124 @@ test('reports missing CLI, read error and confirmed empty roster separately, the
   assert.equal(status().text, '1 个 Bot')
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+const until = async (done: () => boolean | undefined) => {
+  for (let i = 0; !done() && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 5))
+  assert.ok(done())
+}
+
+test('a restart shows the saved roster at once, while Orca is still starting, and then recovers by itself', async () => {
+  let up = false
+  let lists = 0
+  const run: WorkerDeps['runOrcaCli'] = async args => {
+    if (args[1] === 'list') lists++
+    if (!up) throw Object.assign(new Error('/private/runtime not ready'), { code: 1 })
+    return cliJson(args[1] === 'list' ? { bots: [localBot, pairedBot] } : { worktrees: [] })
+  }
+  up = true
+  const before = await mountRoutingWorker(run)
+  await before.request('bots.snapshot', { force: true })
+  const saved = before.host.data().storage
+  await before.deactivate()
+  assert.ok(saved['roster.v1'])
+  up = false
+  lists = 0
+  const worker = await mountRoutingWorker(run, { enablePolling: true, enableLocalBridge: false, rosterRetryMs: [10, 10, 10, 10] }, saved)
+  type Shot = { counts: { all: number }; rosterError?: object; rosterStale?: object }
+  const shots = () => worker.posts.filter(p => p.event === 'bots.updated').map(p => p.payload as unknown as Shot)
+  try {
+    const first = await worker.request('bots.snapshot', undefined)
+    assert.equal(first.counts.all, 2)
+    assert.equal(first.rosterError, undefined)
+    assert.ok(first.rosterStale)
+    await until(() => lists >= 4) // JSON, then text, twice
+    up = true
+    await until(() => shots().length > 0 && !shots().at(-1)!.rosterStale)
+    assert.ok(shots().every(s => s.counts.all === 2 && !s.rosterError), 'never blank, never an error page')
+    assert.ok(!JSON.stringify(worker.posts).includes('/private'))
+  } finally { await worker.deactivate() }
+})
+
+test('a first start with nothing saved retries within seconds and clears its error alone', async () => {
+  let failures = 2
+  const worker = await mountRoutingWorker(async args => {
+    if (args[1] === 'list' && failures > 0) { if (args.includes('--json')) failures--; throw Object.assign(new Error('x'), { killed: true }) }
+    return cliJson(args[1] === 'list' ? { bots: [localBot] } : { worktrees: [] })
+  }, { enablePolling: true, enableLocalBridge: false, rosterRetryMs: [10, 10] })
+  try {
+    assert.match((await worker.request('bots.snapshot', undefined)).rosterError!.message, /自动重试/)
+    await until(() => (worker.posts.filter(p => p.event === 'bots.updated').at(-1)?.payload as { counts?: { all: number } })?.counts?.all === 1)
+    assert.equal((await worker.request('bots.snapshot', undefined)).rosterError, undefined)
+  } finally { await worker.deactivate() }
+})
+
+test('one failed read keeps the Bots on screen, and a slow node never delays opening the panel', async () => {
+  let now = 1_000_000
+  let mode: 'ok' | 'fail' | 'hang' = 'ok'
+  let release = () => {}
+  const worker = await mountRoutingWorker(async args => {
+    if (args[1] === 'list' && mode === 'fail') throw Object.assign(new Error('x'), { killed: true })
+    if (args[1] === 'list' && mode === 'hang') await new Promise<void>(resolve => { release = resolve })
+    return cliJson(args[1] === 'list' ? { bots: [localBot] } : { worktrees: [localHome] })
+  }, { now: () => now })
+  try {
+    const good = await worker.request('bots.snapshot', { force: true })
+    mode = 'fail'
+    const kept = await worker.request('bots.snapshot', { force: true })
+    assert.deepEqual([kept.counts.all, kept.rosterError, kept.rosterStale], [1, undefined, { at: 1_000_000 }])
+    assert.equal(kept.soloBots[0].folderWorkspaceId, good.soloBots[0].folderWorkspaceId)
+    mode = 'hang'
+    now += 60_000
+    const started = Date.now()
+    assert.equal((await worker.request('bots.snapshot', undefined)).counts.all, 1)
+    assert.ok(Date.now() - started < 200)
+    mode = 'ok'
+    release()
+    await until(() => !(worker.posts.filter(p => p.event === 'bots.updated').at(-1)?.payload as { rosterStale?: object } | undefined)?.rosterStale)
+  } finally { release(); await worker.deactivate() }
+})
+
+test('a switched-off computer does not hold up the live rooms, and its late answer is used once', async () => {
+  const peer = { id: 'peer', name: 'Mac mini', pairingRevision: 1 }
+  let lists = 0
+  let slow: () => void = () => {}
+  const waits = { cli: false }
+  const bots = [localBot, { id: 'm', name: '成员', server: { name: peer.name, on: peer.name } }]
+  const worker = await mountRoutingWorker(async args => {
+    if (args[0] === 'environment') return cliJson({ environments: [peer, { id: 'air', name: 'Air', pairingRevision: 1 }] })
+    if (args[0] === 'bot') {
+      lists++
+      if (waits.cli) await new Promise<void>(resolve => { slow = resolve })
+      return cliJson({ bots: waits.cli ? [...bots, { id: 'new', name: '新来的' }] : bots, unreachable: ['Air'] })
+    }
+    return cliJson({ worktrees: args.includes('--environment') ? [{ worktreeId: 'folder:room', hostId: 'local' }] : [localHome] })
+  }, { patienceMs: 30, catalog: new PairedCatalog({ lists: async t => t.id === 'air' ? new Promise(() => {}) : {
+    groups: [{ id: 'g', name: '精读项目', folderWorkspaceId: 'room', members: [{ botId: 'm' }] }], bots: [{ id: 'm' }]
+  }, avatar: async () => null }) })
+  try {
+    assert.equal((await worker.request('bots.snapshot', { force: true })).counts.all, 2)
+    waits.cli = true
+    lists = 0
+    const started = Date.now()
+    const quick = await worker.request('bots.snapshot', { force: true })
+    assert.ok(Date.now() - started < 500)
+    assert.deepEqual([quick.counts.all, quick.groups[0].canOpenGroupChat, quick.rosterStale], [2, true, undefined])
+    assert.ok(!quick.hosts.some(h => h.catalogNotice), 'still reading is not a failure')
+    slow()
+    await until(() => (worker.posts.filter(p => p.event === 'bots.updated').at(-1)?.payload as { counts?: { all: number } })?.counts?.all === 3)
+    await new Promise(resolve => setTimeout(resolve, 250))
+    assert.equal(lists, 1, 'one slow read, one follow-up, no loop')
+  } finally { slow(); await worker.deactivate() }
+})
+
+test('a saved roster is checked before use', () => {
+  assert.equal(restoreRoster(null), null)
+  assert.equal(restoreRoster({ version: 2, bots: [localBot] }), null)
+  assert.equal(restoreRoster({ version: 1, bots: [{ id: 'a', name: 'x', host: '--bad' }, { id: 1 }, null] }), null)
+  assert.deepEqual(restoreRoster({ version: 1, bots: [{ id: 'a', name: 'x', host: 'local', extra: 1 }], unreachableHosts: ['m', 3] }), {
+    bots: [{ id: 'a', name: 'x', host: 'local', hostLabel: 'local', agent: 'unknown', specialty: '', paused: false, chatsCount: 1, hasHomeChat: true }],
+    unreachableHosts: ['m'] })
 })
 
 test('rejects unrecognized legacy output, but accepts a real text roster, explicit empty list and offline peer', async () => {
@@ -282,6 +517,7 @@ test('coalesces workspace changes without a full refresh and reuses the current 
   assert.deepEqual(worker.posts, [])
   now += 1
   await worker.request('bots.snapshot', { force: false })
+  await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(calls.filter((args) => args[1] === 'list').length, 1)
   await worker.deactivate()
 })
@@ -336,7 +572,7 @@ test('fetches once per reachable node, isolates timeouts and preserves local and
   })
   const snapshot = await worker.request('bots.snapshot', { force: true })
   assert.deepEqual(calls.sort(), [pairedHost, 'broken', 'local', 'slow'].sort())
-  assert.deepEqual(snapshot.unreachableHosts?.sort(), ['broken', 'empty-node', 'env-offline', 'slow'])
+  assert.deepEqual(snapshot.unreachableHosts?.sort(), ['empty-node', 'env-offline'])
   assert.ok(snapshot.hosts.some((h) => h.id === 'empty-node' && h.unreachable && h.count === 0))
   assert.ok(snapshot.hosts.some((h) => h.id === 'env-offline' && h.unreachable && h.count === 1))
   const byId = (id: string) => snapshot.soloBots.find((bot) => bot.id === id)
@@ -347,7 +583,8 @@ test('fetches once per reachable node, isolates timeouts and preserves local and
   assert.equal(byId('no-home')?.hostUnreachable, false)
   assert.equal(byId('no-home')?.folderWorkspaceId, null)
   for (const id of ['timeout', 'failure', 'offline']) {
-    assert.equal(byId(id)?.hostUnreachable, true)
+    assert.equal(byId(id)?.hostUnreachable, id === 'offline')
+    if (id !== 'offline') assert.equal(snapshot.hosts.find(h => h.id === byId(id)?.host)?.workspaceStatus, 'unavailable')
     assert.equal(byId(id)?.folderWorkspaceId, null)
   }
   await worker.deactivate()
@@ -478,7 +715,7 @@ test('fails closed on malformed or forwarded node rosters, truncated pages, inva
   roster = cliJson({ bots: [nativeBot] })
   assert.equal((await worker.request('bots.openChat', { ...pairedInput, folderWorkspaceId: 'another' })).code, 'workspace_mismatch')
   for (page of ['bad JSON', '{"ok":false,"result":{"worktrees":[]}}', '{}']) {
-    assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'remote_host_unreachable')
+    assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'missing_workspace_id')
   }
   page = cliJson({ worktrees: [pairedHome], truncated: true, totalCount: 400 })
   assert.equal((await worker.request('bots.openChat', pairedInput)).code, 'missing_workspace_id')
@@ -585,7 +822,7 @@ test('both clients follow native joins, duplicate records, restarts and removals
       if (step === 'join' || step === 'duplicate') second.push(localBot.id)
       if (step === 'remove') second = []
       if (step === 'restart') {
-        assert.deepEqual(worker.host.callsOf('storage.set'), [])
+        assert.deepEqual(worker.host.callsOf('storage.set').filter(c => (c as { key: string }).key !== 'roster.v1'), [])
         await worker.deactivate()
         worker = await mount()
       }
@@ -621,7 +858,7 @@ test('both clients follow native joins, duplicate records, restarts and removals
       assert.equal(failed.code, 'workspace_open_failed')
       assert.deepEqual(worker.host.callsOf('workspace.open').at(-1), { workspaceId: 'folder:room-two' })
       worker.host.respond('workspace.open', { opened: true })
-      assert.deepEqual(worker.host.callsOf('storage.set'), [])
+      assert.deepEqual(worker.host.callsOf('storage.set').filter(c => (c as { key: string }).key !== 'roster.v1'), [])
     }
   } finally {
     await worker.deactivate()
@@ -654,7 +891,7 @@ test('custom saves confirm the readback, keep other rooms, and report a silently
     assert.deepEqual(failed.snapshot.groups.map((g) => g.botIds), [[localBot.id], [], [localBot.id]])
     worker.host.respond('storage.get', { value: null })
     assert.equal((await worker.request('bots.saveCustomGroups', { groups: [] })).ok, false)
-    assert.deepEqual(Object.keys(worker.host.data().storage), ['customGroups'])
+    assert.deepEqual(Object.keys(worker.host.data().storage).filter(k => k !== 'roster.v1'), ['customGroups'])
   } finally {
     await worker.deactivate()
   }
@@ -1117,7 +1354,8 @@ test('handles snapshot, saveCustomGroups, listChats, openChat, command and event
   assert.equal(snap.groups.length, 1)
   assert.equal(snap.groups[0].canOpenGroupChat, true)
   assert.equal(snap.soloBots.length, 1)
-  assert.equal(snap.avatarAssets['mascot:P3'], 'data:image/webp;base64,UklGRg==')
+  assert.deepEqual(snap.avatarAssets, {})
+  assert.equal((await worker.request('bots.avatarAssets', { keys: ['mascot:P3'] })).assets['mascot:P3'], 'data:image/webp;base64,UklGRg==')
   assert.equal(host.callsOf('statusBar.update').length, 1)
 
   // Opening a DB group chat calls workspace.open directly and never triggers bot chats open CLI
@@ -1344,7 +1582,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
 
   const snap = await worker.request('bots.snapshot', { force: true })
   assert.equal(snap.groups.find((g) => g.id === 'db:demo-group-1')?.canOpenGroupChat, true)
-  assert.equal(snap.groups.find((g) => g.id === 'db:remote-unsynced')?.canOpenGroupChat, false)
+  assert.ok(!snap.groups.some(g => g.id === 'db:remote-unsynced')) // never import a foreign directory from SQLite
   cliCalls.length = 0
 
   // 1a. Group route opens real shared workspace via workspace.open and never invokes bot chats open CLI
@@ -1377,7 +1615,7 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   })
   assert.equal(missingWsRes.ok, false)
   assert.equal(missingWsRes.code, 'missing_workspace_id')
-  assert.ok(missingWsRes.message?.includes('缺少关联的群聊工作区 ID'))
+  assert.ok(missingWsRes.message?.includes('Orca 左侧'))
   assert.equal(cliCalls.length, 0)
   assert.equal(host.callsOf('workspace.open').length, 1)
 
@@ -1396,7 +1634,8 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   failWorkspaceOpen = false
   assert.equal(failedWsRes.ok, false)
   assert.equal(failedWsRes.code, 'workspace_open_failed')
-  assert.ok(failedWsRes.message?.includes('workspace not listed on desktop'))
+  assert.ok(failedWsRes.message?.includes('Orca 左侧'))
+  assert.ok(!failedWsRes.message?.includes('workspace not listed on desktop'))
   assert.equal(cliCalls.length, 0)
 
   // 2. Group route rejects non-group targetType and proxy session IDs
@@ -1460,4 +1699,405 @@ test('enforces strict targetType isolation and blocks group-member proxy session
   assert.equal(cliCalls.some((c) => c.includes('bot-group-member-')), false)
 
   await worker.deactivate()
+})
+
+test('Air replay restores 6 native groups, 18 links, 12 members, 12 solo and all 24 portraits in two fresh panel instances', async () => {
+  const hosts: Environment[] = [
+    { id: 'studio-id', name: 'Mac Studio', pairingRevision: 1 },
+    { id: 'mini-id', name: 'Mac Mini', pairingRevision: 2 }
+  ]
+  const designs = 'B1 D1 E1 F1 G1 H1 H2 J1 L2 M1 O1 P3 R3 T1'.split(' ')
+  const roster = Array.from({ length: 24 }, (_, i) => {
+    const node = hosts[Number(i >= 19)]
+    return { name: `成员${i}`, id: `bot-${i}`, server: { name: node.name, on: node.name } }
+  })
+  const groups = [[0, 1, 2, 3], [0, 4, 5], [4, 6, 7], [2, 8, 9], [0, 10], [3, 4, 11]]
+    .map((members, i) => ({
+      id: `g${i}`, name: `项目${i}`, hostId: 'local', folderWorkspaceId: `ws-${i}`,
+      members: members.map((id, n) => ({ botId: roster[id].id, ...(n % 2 ? { hostId: 'local' } : {}) })),
+      latest: { authorName: '示例', text: `进度${i}`, at: i }
+    }))
+  let now = Date.now()
+  let online = true
+  const catalogCalls: string[] = []
+  const catalog = new PairedCatalog({
+    lists: async target => {
+      catalogCalls.push(target.id)
+      if (!online && target.id === hosts[0].id) return {}
+      return { groups: target.id === hosts[0].id ? groups : [],
+        bots: roster.flatMap((bot, i) => bot.server.name !== target.name ? [] :
+          [{ id: bot.id, avatar: 'mascot:' + designs[i % designs.length], unusedConfig: 'private-marker' }]) }
+    }, avatar: async () => { throw new Error('no uploads') }
+  }, 'air', () => now)
+  let reads = 0
+  const worker = await mountRoutingWorker(async args => {
+    reads++
+    if (args[0] === 'environment') return cliJson({ environments: hosts })
+    if (args[0] === 'bot') return cliJson({ bots: online ? roster : roster.slice(19),
+      unreachable: online ? [] : [{ name: hosts[0].name }] })
+    const target = args.at(-1)
+    assert.ok(!hosts.some(h => h.name === target))
+    return cliJson({ worktrees: target === hosts[0].id ? groups.map(g => ({
+      workspaceKind: 'folder-workspace', worktreeId: 'folder:' + g.folderWorkspaceId, hostId: 'local',
+      environment: { id: target }, address: { environment: target, worktree: 'folder:' + g.folderWorkspaceId }
+    })) : [] })
+  }, { catalog, now: () => now, readMascotAssets: async ids => {
+    assert.equal(ids.length, 14)
+    return new Map(ids.map((id, i) => ['mascot:' + id, 'data:image/webp;base64,' +
+      String.fromCharCode(65 + i).repeat(i === 0 ? 144_000 : 8100)]))
+  } })
+  try {
+    const [snap, clone] = await Promise.all([worker.request('bots.snapshot', {}), worker.request('bots.snapshot', {})])
+    assert.equal(clone.counts.all, 24)
+    assert.deepEqual(catalogCalls.sort(), ['mini-id', 'studio-id'])
+    assert.equal(snap.groups.length, 6)
+    assert.equal(snap.groups.flatMap(g => g.bots).length, 18)
+    assert.equal(new Set(snap.groups.flatMap(g => g.botIds)).size, 12)
+    assert.equal(snap.soloBots.length, 12)
+    assert.equal(snap.hosts.find(h => h.id === hosts[1].id)?.catalogStatus, 'empty')
+    assert.equal(snap.groups[1].latestPreview, '进度1')
+    assert.ok(snap.groups.every(g => g.host === hosts[0].id && g.canOpenGroupChat && g.bots.every(b => b.host === g.host)))
+    assert.deepEqual(snap.avatarAssets, {})
+    assert.ok(!JSON.stringify(snap).includes('private-marker'))
+    const bots: BotItem[] = getAllBotsFromSnapshot(snap)
+    assert.equal(bots.length, 24)
+    assert.ok(bots.every(b => b.avatarKey?.startsWith('mascot:')))
+    for (let instance = 0; instance < 2; instance++) {
+      const cache: Record<string, string> = {}
+      let requests = 0
+      const fetch = createAvatarFetcher(cache, async (keys: string[]) => {
+        requests++
+        const answer = await worker.request('bots.avatarAssets', { keys })
+        assert.ok(Buffer.byteLength(JSON.stringify(answer)) < 192 * 1024)
+        return answer
+      }, () => {})
+      await Promise.all([fetch(snap), fetch(snap)])
+      assert.equal(Object.keys(cache).length, 14)
+      assert.equal(bots.filter(b => resolveBotAvatarUrl(b, snap, cache)).length, 24)
+      assert.ok(Buffer.byteLength(JSON.stringify(cache)) > 241 * 1024)
+      assert.ok(requests >= 2 && requests <= 4)
+      const first = requests
+      await fetch(snap)
+      assert.equal(requests, first)
+    }
+    assert.deepEqual((await worker.request('bots.avatarAssets', { keys: ['../../etc', 'upload:other'] })).assets, {})
+    assert.deepEqual((await worker.request('bots.avatarAssets', { keys: Array(9).fill('mascot:B1') })).assets, {})
+    const room = snap.groups[0]
+    const request = { groupId: room.id, host: room.host, folderWorkspaceId: room.folderWorkspaceId! }
+    const before = reads
+    assert.equal((await worker.request('bots.openGroupChat', request)).workspaceId, 'folder:ws-0')
+    assert.equal(reads, before)
+    assert.ok(!(await worker.request('bots.openGroupChat', { ...request, host: 'mini-id' })).ok)
+    now += 61_000
+    assert.ok(!(await worker.request('bots.openGroupChat', request)).ok)
+    online = false
+    const stale = await worker.request('bots.snapshot', { force: true })
+    assert.equal(stale.counts.all, 24)
+    assert.equal(stale.groups.length, 6)
+    assert.ok(stale.groups.every(g => !g.canOpenGroupChat && g.bots.every(b => b.hostUnreachable)))
+    assert.ok(!(await worker.request('bots.openGroupChat', request)).ok)
+    assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:ws-0' }])
+  } finally { await worker.deactivate() }
+})
+
+test('Studio 9-group regression keeps 28 links, 17 unique members, 15 solo Bots and batched portraits after status-bar expansion', async () => {
+  const peer = { id: 'mini', name: 'Mac Mini', pairingRevision: 1 }
+  const designs = 'B1 D1 E1 F1 G1 H1 H2 J1 L2 M1 O1 P3 R3 T1 T2 U1'.split(' ')
+  const roster = Array.from({ length: 32 }, (_, i) => ({
+    id: 'bot-' + i, name: '样例成员' + i, ...(i < 26 ? {} : { server: { name: peer.name, on: peer.name } })
+  }))
+  const portraits = roster.map((bot, i) => ({ id: bot.id, name: bot.name, avatar: 'mascot:' + designs[i % 16] }))
+  const members = [[0, 1, 2, 3], [0, 4, 5], [4, 6, 7], [2, 8, 9], [0, 10], [3, 4, 11],
+    [0, 12, 13], [4, 14, 15], [0, 1, 2, 16]]
+  const rooms = parseDbBotGroups(members.map((ids, i) => ({
+    id: 'studio-' + i, record: JSON.stringify({
+      name: '项目' + i, folderWorkspaceId: 'studio-room-' + i, members: ids.map(n => ({ botId: roster[n].id }))
+    })
+  })))
+  let launches = 0
+  const catalog = new PairedCatalog({
+    lists: async () => ({ groups: [], bots: portraits.slice(26) }), avatar: async () => null
+  })
+  const worker = await mountRoutingWorker(async args => {
+    if (args[0] === 'environment') return cliJson({ environments: [peer] })
+    if (args[0] === 'bot') return cliJson({ bots: roster })
+    return cliJson({ worktrees: [] })
+  }, {
+    catalog, readDbBotGroups: async () => rooms,
+    readLocalBotMeta: async () => ({ byId: new Map(portraits.slice(0, 26).map(b => [b.id, b])), byName: new Map() }),
+    readMascotAssets: async ids => new Map(ids.map(id => ['mascot:' + id, 'data:image/webp;base64,UklGRg=='])),
+    findFloatApp: async () => '/fixture.app',
+    launchFloatApp: async () => { launches++; return { ok: true } }
+  })
+  try {
+    assert.ok(String(await worker.command('bot-command-center.refresh')).includes('共 32 个 Bot'))
+    assert.equal(launches, 1)
+    const snapshot = await worker.request('bots.snapshot', {})
+    assert.equal(getGroups(snapshot).length, 9)
+    assert.equal(snapshot.groups.flatMap(g => g.bots).length, 28)
+    assert.equal(new Set(snapshot.groups.flatMap(g => g.botIds)).size, 17)
+    assert.equal(snapshot.soloBots.length, 15)
+    assert.equal(getMiniItems(snapshot, null, 32).filter(item => item.kind === 'bot').length, 32)
+    const cache: Record<string, string> = {}
+    const batches: number[] = []
+    const fetch = createAvatarFetcher(cache, async (keys: string[]) => {
+      batches.push(keys.length)
+      return worker.request('bots.avatarAssets', { keys })
+    }, () => {})
+    await fetch(snapshot)
+    assert.deepEqual(batches, [8, 8])
+    const bots: BotItem[] = getAllBotsFromSnapshot(snapshot)
+    assert.equal(bots.filter(bot => resolveBotAvatarUrl(bot, snapshot, cache)).length, 32)
+    for (const room of snapshot.groups) {
+      const result = await worker.request('bots.openGroupChat', { groupId: room.id })
+      assert.equal(result.workspaceId, 'folder:' + room.folderWorkspaceId)
+    }
+    assert.equal(worker.host.callsOf('workspace.open').length, 9)
+  } finally { await worker.deactivate() }
+})
+
+test('Studio does not fetch its own directory again, duplicate bare folder selectors are refused and a restricted peer keeps its roster', async () => {
+  const called: string[] = []
+  const peer = { id: 'peer', name: 'Mac Mini', pairingRevision: 2 }
+  let restricted = false
+  const catalog = new PairedCatalog({
+    lists: async t => {
+      called.push(t.id)
+      return restricted ? { unsupported: true } : {
+        groups: [{ id: 'same', name: '同名', members: [{ botId: 'same' }], folderWorkspaceId: 'shared' }],
+        bots: [{ id: 'same', avatar: 'mascot:B1' }]
+      }
+    }, avatar: async () => null
+  })
+  const worker = await mountRoutingWorker(async args => {
+    if (args[0] === 'environment') return cliJson({ environments: [{ id: 'local' }, peer] })
+    if (args[0] === 'bot') return cliJson({ bots: [{ id: 'same', name: 'B' },
+      { id: 'same', name: 'B', server: { name: peer.name, on: peer.name } }] })
+    return cliJson({ worktrees: [{ worktreeId: 'folder:shared' }] })
+  }, { catalog, readDbBotGroups: async () => parseDbBotGroups([{ id: 'same', record: JSON.stringify({
+    name: '同名', members: [{ botId: 'same' }], folderWorkspaceId: 'shared'
+  }) }]) })
+  try {
+    const snap = await worker.request('bots.snapshot', {})
+    assert.deepEqual(called, ['peer'])
+    assert.equal(snap.groups.length, 2)
+    assert.deepEqual(snap.groups.map(g => g.bots[0].host), ['local', 'peer'])
+    assert.equal(new Set(snap.groups.map(g => g.id)).size, 2)
+    assert.ok(snap.groups.every(g => !g.canOpenGroupChat))
+    for (const groupId of ['same', ...snap.groups.map(g => g.id)]) {
+      assert.equal((await worker.request('bots.openGroupChat', { groupId })).ok, false)
+    }
+    assert.deepEqual(worker.host.callsOf('workspace.open'), [])
+    restricted = true
+    const stale = await worker.request('bots.snapshot', { force: true })
+    assert.equal(stale.counts.all, 2)
+    assert.equal(stale.hosts.find(h => h.id === 'peer')?.catalogStatus, 'unsupported')
+    assert.equal(stale.groups.length, 2)
+    const notice = stale.hosts.find(h => h.id === 'peer')?.catalogNotice
+    assert.equal(notice, 'Mac Mini 群目录版本受限，当前显示上次同步的 1 个群组。请更新本机与该节点的 Orca 后刷新。')
+    assert.ok(stale.warnings?.includes(notice!))
+    assert.equal(stale.hosts.find(h => h.id === 'local')?.catalogNotice, undefined)
+  } finally { await worker.deactivate() }
+})
+
+test('valid remote groups are stored, shown with a notice after a restart, and stay closed until a live read confirms them', async () => {
+  const peer = { id: 'peer', name: 'Mac mini', pairingRevision: 1 }
+  let mode: 'ok' | 'unsupported' | 'local' | 'error' = 'ok'
+  const mount = (storage = {}) => mountRoutingWorker(async args => {
+    if (args[0] === 'environment') return cliJson({ environments: [peer] })
+    if (args[0] === 'bot') return cliJson({ bots: [{ id: 'm', name: '成员', server: { name: peer.name, on: peer.name } }] })
+    return cliJson({ worktrees: args.includes('--environment') ? [{ worktreeId: 'folder:room', hostId: 'local' }] : [] })
+  }, { catalog: new PairedCatalog({ lists: async () => {
+    if (mode === 'error') throw new Error('private')
+    if (mode === 'local') return { unsupported: true, local: true }
+    return mode === 'unsupported' ? { unsupported: true } : {
+      groups: [{ id: 'g', name: '精读项目', folderWorkspaceId: 'room', members: [{ botId: 'm' }] }], bots: [{ id: 'm', avatar: 'mascot:B1' }]
+    }
+  }, avatar: async () => null }) }, storage)
+  const first = await mount()
+  const live = await first.request('bots.snapshot', { force: true })
+  assert.equal(live.hosts.find(h => h.id === 'peer')?.catalogStatus, 'ready')
+  assert.ok(live.groups[0].canOpenGroupChat)
+  // The room itself opens, never the home of one of its members.
+  first.host.respond('workspace.open', { opened: true })
+  await first.request('bots.openGroupChat', { groupId: live.groups[0].id })
+  assert.ok(JSON.stringify(first.host.callsOf('workspace.open')).includes('folder:room'))
+  const storage = first.host.data().storage
+  await first.deactivate()
+  assert.ok(storage['pairedCatalog.v1'])
+  for (const [next, status, text] of [['unsupported', 'unsupported', '版本受限'],
+    ['local', 'unsupported', '原因在本机'], ['error', 'unreachable', '读取失败']] as const) {
+    mode = next
+    const again = await mount({ 'pairedCatalog.v1': storage['pairedCatalog.v1'], 'ui.colorScheme': 'dark' })
+    try {
+      const snap = await again.request('bots.snapshot', {})
+      assert.equal(snap.colorScheme, 'dark')
+      assert.equal(snap.hosts.find(h => h.id === 'peer')?.catalogStatus, status)
+      assert.deepEqual(snap.groups.map(g => [g.name, g.bots.length, !!g.canOpenGroupChat]), [['精读项目', 1, false]])
+      assert.ok(snap.warnings?.some(w => w.includes(text) && w.includes('上次同步的 1 个群组') && !w.includes('private')))
+      // A cause on this computer must not blame the peer's version, or the reverse.
+      if (next === 'local') assert.ok(!snap.warnings?.some(w => w.includes('版本受限')))
+      else assert.ok(!snap.warnings?.some(w => w.includes('原因在本机')))
+      assert.equal((await again.request('bots.openGroupChat', { groupId: snap.groups[0].id })).ok, false)
+      assert.deepEqual(again.host.callsOf('workspace.open'), [])
+    } finally { await again.deactivate() }
+  }
+})
+
+test('a first build shows in the status bar, and a missing compiler leaves a copyable command', async () => {
+  let reject: (reason: Error) => void = () => {}
+  const worker = await mountRoutingWorker(async args => cliJson(args[0] === 'bot' ? { bots: [localBot] } : { worktrees: [] }), {
+    findFloatApp: async () => null,
+    launchFloatApp: async () => ({ ok: true }),
+    buildFloatApp: async options => {
+      options?.progress?.(FIRST_BUILD + ' 编译约需 1–3 分钟，完成后自动打开。')
+      return new Promise<string>((_, fail) => { reject = fail })
+    }
+  })
+  const bar = () => (worker.host.callsOf('statusBar.update').at(-1) as { text: string; tooltip: string })
+  const tick = () => new Promise(resolve => setTimeout(resolve, 10))
+  try {
+    await worker.request('bots.snapshot', {})
+    await worker.request('bots.openFloatWindow')
+    await tick()
+    assert.equal(bar().text, '正在为本机首次构建小窗…')
+    assert.equal((await worker.request('bots.floatWindowStatus')).phase, 'building')
+    reject(new FloatBuildError('请运行 ' + INSTALL_TOOLS, INSTALL_TOOLS))
+    await tick()
+    const status = await worker.request('bots.floatWindowStatus')
+    assert.deepEqual([status.phase, status.command], ['failed', 'xcode-select --install'])
+    assert.equal(bar().text, '小窗待安装编译工具')
+    assert.ok(bar().tooltip.includes('xcode-select --install'))
+    // Everything in the sidebar keeps working without the window.
+    assert.equal((await worker.request('bots.snapshot', { force: true })).counts.all, 1)
+  } finally { await worker.deactivate() }
+})
+
+test('enumeration outages retain a read-only directory until recovery or confirmed removal; collisions cannot inherit an identity', async () => {
+  const peer = { id: 'first', name: 'Mac Studio', pairingRevision: 1 }
+  const conflict = { id: 'second', name: peer.id, pairingRevision: 1 }
+  let stage = 'normal'
+  let directoryReads = 0
+  const catalog = new PairedCatalog({ lists: async t => {
+    directoryReads++
+    return t.id !== peer.id ? { groups: [], bots: [] } : {
+      groups: [{ id: 'one', name: '项目', folderWorkspaceId: 'room', members: [{ botId: 'same' }] }],
+      bots: [{ id: 'same', avatar: 'mascot:B1' }]
+    }
+  }, avatar: async () => null })
+  const worker = await mountRoutingWorker(async args => {
+    if (args[0] === 'environment') {
+      if (stage === 'outage') throw new Error('timeout')
+      return cliJson({ environments: stage === 'removed' ? [] : stage === 'collision' ? [peer, conflict] : [peer] })
+    }
+    if (args[0] === 'bot') {
+      assert.equal(args[1], 'list')
+      return cliJson({ bots: stage === 'removed' ? [] : [{ id: 'same', name: '同名助手',
+        server: { on: stage === 'collision' ? peer.id : peer.name, name: peer.name } }] })
+    }
+    return cliJson({ worktrees: args.includes('--environment') ? [{ worktreeId: 'folder:room', hostId: 'local' }] : [] })
+  }, { catalog })
+  try {
+    const refresh = () => worker.request('bots.snapshot', { force: true })
+    const baseline = await refresh()
+    assert.ok(baseline.groups[0].canOpenGroupChat)
+    await worker.request('bots.saveCustomGroups', { groups: [] })
+    assert.equal(directoryReads, 1)
+    stage = 'outage'
+    for (let i = 0; i < 2; i++) {
+      const s = await refresh()
+      assert.equal(s.groups[0].bots[0].host, peer.id)
+      assert.equal(s.groups[0].catalogStatus, 'syncing')
+      assert.ok(!s.groups[0].canOpenGroupChat)
+      assert.equal(directoryReads, 1)
+      assert.ok(!(await worker.request('bots.openGroupChat', { groupId: s.groups[0].id })).ok)
+      assert.ok(!(await worker.request('bots.listChats', { host: peer.id, botName: '同名助手' })).ok)
+    }
+    stage = 'normal'
+    assert.ok((await refresh()).groups[0].canOpenGroupChat)
+    stage = 'collision'
+    const snap = await refresh()
+    assert.equal(snap.groups[0].bots.length, 0)
+    assert.equal(snap.soloBots[0].avatarKey, null)
+    assert.ok(snap.soloBots[0].routeUnavailable)
+    assert.ok(!(await worker.request('bots.openChat', { host: snap.soloBots[0].host, botName: '同名助手' })).ok)
+    assert.deepEqual(worker.host.callsOf('workspace.open'), [])
+    stage = 'removed'
+    assert.equal((await refresh()).groups.length, 0)
+    stage = 'outage'
+    assert.equal((await refresh()).groups.length, 0)
+    for (const on of ['local', '', '--bad']) {
+      assert.deepEqual(parseBotListJson(cliJson({ bots: [{ name: '伪本机', server: { on } }] })), [])
+    }
+  } finally { await worker.deactivate() }
+})
+
+test('bots.updatePinnedTarget persists in orca.storage, preserves offline keys, serializes updates and broadcasts', async () => {
+  let online = true
+  const worker = await mountRoutingWorker(async (args) => {
+    if (args[0] === 'bot' && args[1] === 'list') {
+      return cliJson({
+        bots: [
+          { id: 'b1', name: '甲助手', agent: 'codex', paused: false },
+          { id: 'b2', name: '乙助手', agent: 'claude', paused: false },
+          ...(online ? [{ id: 'r1', name: '远端助手', agent: 'codex', paused: false, server: { name: 'Mac Mini', on: 'mini-1' } }] : [])
+        ],
+        unreachable: online ? [] : ['mini-1']
+      })
+    }
+    return cliJson({ worktrees: [] })
+  }, {
+    readDbBotGroups: async () => parseDbBotGroups([
+      { id: 'g1', record: JSON.stringify({ name: '一组', folderWorkspaceId: 'ws-g1', members: ['b1'] }) },
+      { id: 'g2', record: JSON.stringify({ name: '二组', folderWorkspaceId: 'ws-g2', members: [] }) }
+    ])
+  })
+
+  try {
+    const initial = await worker.request('bots.snapshot', { force: true })
+    assert.deepEqual(initial.pinnedTargets, { groups: [], bots: [] })
+    assert.deepEqual(initial.groups.map((g) => g.id), ['db:g1', 'db:g2'])
+
+    // Pin g2 -> moves ahead of g1
+    const pinG2 = await worker.request('bots.updatePinnedTarget', { kind: 'group', key: 'db:g2', action: 'pin' })
+    assert.equal(pinG2.ok, true)
+    assert.deepEqual(pinG2.pinnedTargets.groups, ['db:g2'])
+    assert.deepEqual(pinG2.snapshot?.groups.map((g) => g.id), ['db:g2', 'db:g1'])
+
+    // Pin remote bot & local bot in parallel (serialized cleanly)
+    const [rPin, b2Pin] = await Promise.all([
+      worker.request('bots.updatePinnedTarget', { kind: 'bot', key: 'mini-1::r1', action: 'pin' }),
+      worker.request('bots.updatePinnedTarget', { kind: 'bot', key: 'local::b2', action: 'pin' })
+    ])
+    assert.equal(rPin.ok, true)
+    assert.equal(b2Pin.ok, true)
+    assert.deepEqual(b2Pin.pinnedTargets.bots, ['local::b2', 'mini-1::r1'])
+
+    // moveTop puts remote bot first
+    const moved = await worker.request('bots.updatePinnedTarget', { kind: 'bot', key: 'mini-1::r1', action: 'moveTop' })
+    assert.deepEqual(moved.pinnedTargets.bots, ['mini-1::r1', 'local::b2'])
+
+    // Peer goes offline: pinned remote key must NOT be dropped from storage or snapshot
+    online = false
+    const offlineSnap = await worker.request('bots.snapshot', { force: true })
+    assert.deepEqual(offlineSnap.pinnedTargets, {
+      groups: ['db:g2'],
+      bots: ['mini-1::r1', 'local::b2']
+    })
+
+    // Unpin g2 -> restores natural group order [db:g1, db:g2]
+    const unpinned = await worker.request('bots.updatePinnedTarget', { kind: 'group', key: 'db:g2', action: 'unpin' })
+    assert.equal(unpinned.ok, true)
+    assert.deepEqual(unpinned.pinnedTargets.groups, [])
+    assert.deepEqual(unpinned.snapshot?.groups.map((g) => g.id), ['db:g1', 'db:g2'])
+
+    // Invalid action / empty key rejected cleanly
+    const bad = await worker.request('bots.updatePinnedTarget', { kind: 'bot', key: '   ', action: 'pin' })
+    assert.equal(bad.ok, false)
+
+    // Panel received bots.updated broadcasts
+    assert.ok(worker.posts.some((p) => p.event === 'bots.updated'))
+  } finally {
+    await worker.deactivate()
+  }
 })

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-command-center",
   "name": "Bot 指挥台",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "description": "右侧边栏多节点 Bot 指挥台：按群组与独立分区实时总览本机与远端 Bot 状态，支持宫格/列表切换与一键直达会话。",
   "author": {
     "name": "Backtthefuture",
@@ -55,7 +55,7 @@
         "title": "默认视图",
         "description": "打开 Bot 指挥台时默认展示的视图模式（当未手动切换保存时生效）。",
         "type": "string",
-        "default": "grid",
+        "default": "list",
         "enum": [
           "grid",
           "list"

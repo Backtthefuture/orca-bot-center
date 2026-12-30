@@ -29,11 +29,29 @@
   --hot: #9baffb;
   --alert: #ffaba3;
   --alert-bg: rgba(255, 171, 163, 0.14);
+  --pin-accent: #f0c36d;
+  --pin-bg: rgba(240, 195, 109, 0.12);
+  --pin-border: rgba(240, 195, 109, 0.34);
   --shadow: rgba(0, 8, 24, 0.44);
   --backdrop: rgba(3, 17, 35, 0.66);
   --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Hiragino Sans GB", sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
   color-scheme: dark;
+}
+
+/* Theme tokens for the pieces shared with the sidebar panel (desk.css). */
+:root {
+  --dk-text: var(--color);
+  --dk-mut: var(--mut);
+  --dk-line: var(--line);
+  --dk-card: var(--panel);
+  --dk-hover: var(--glass);
+  --dk-sel: var(--sel);
+  --dk-tag: var(--tag);
+  --dk-brand: var(--brand);
+  --dk-warn: var(--warn);
+  --dk-warnbg: var(--wait);
+  --dk-font: var(--font-sans);
 }
 
 html[data-theme="light"] {
@@ -59,6 +77,9 @@ html[data-theme="light"] {
   --hot: #5e559d;
   --alert: #ab3f38;
   --alert-bg: rgba(171, 63, 56, 0.12);
+  --pin-accent: #b4690e;
+  --pin-bg: rgba(180, 105, 14, 0.10);
+  --pin-border: rgba(180, 105, 14, 0.32);
   --shadow: rgba(65, 42, 19, 0.2);
   --backdrop: rgba(48, 47, 40, 0.42);
   color-scheme: light;
@@ -353,6 +374,153 @@ input:focus-visible {
   background: var(--panel);
 }
 
+.dock-btn {
+  color: var(--brand);
+}
+
+/* The fallback keeps Orca's navigation and status bar clear. The full-height
+   wing rounds only its exposed corners and shares a straight seam with Orca. */
+.floater.docked-left {
+  border: 0;
+  border-top: 1.5px solid color-mix(in srgb, var(--brand) 34%, var(--nav));
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--nav);
+}
+
+.docked-left .grip {
+  height: 36px;
+  gap: 2px;
+  padding: 0 5px 0 10px;
+  background: var(--nav);
+}
+
+.docked-left .grip-actions { gap: 1px; }
+.docked-left .grip-title { font-size: 12px; font-weight: 650; }
+.docked-left .grip .opt:hover { background: var(--tag); }
+
+/* One shell with Orca: same top bar height, no frame of its own, and a single
+   hairline (border-right above) where the two windows meet. */
+.floater.docked-left.wing {
+  border-top: 0;
+  border-radius: 12px 0 0 12px;
+}
+.docked-left.wing .grip { height: 38px; }
+
+/* The drawer is attached to the screen edge and lies over Orca. */
+.floater.docked-left.drawer {
+  border-top: 0;
+  border-right-color: var(--line-strong);
+  border-radius: 0 12px 12px 0;
+}
+.docked-left.drawer .grip { height: 38px; }
+.docked-left .drawer-pin.pinned { color: var(--brand); background: var(--sel); }
+
+.docked-left .grip { border-bottom: 0; }
+.docked-left .grip-title { letter-spacing: .15px; }
+.docked-left.wing .panefoot { height: 30px; min-height: 30px; }
+
+.wing-tools {
+  display: grid;
+  grid-template-columns: 1.22fr 1fr 1fr;
+  gap: 3px;
+  padding: 0 7px 7px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.wing-tools button, .wing-guide button {
+  min-height: 26px;
+  gap: 4px;
+  padding: 0 4px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--mid);
+  white-space: nowrap;
+}
+
+.wing-tools [data-action="native-sidebar"] { color: var(--brand); background: var(--sel); }
+.wing-tools button:hover { background: var(--tag); color: var(--brand); }
+.wing-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 6px 7px 0;
+  padding: 6px 7px;
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--mid);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  text-wrap: balance;
+}
+.wing-guide button { padding: 0 7px; color: var(--bt); background: var(--brand); }
+.wing-guide span span { display: inline-block; white-space: nowrap; }
+.wing-guide.attempted { flex-wrap: wrap; }
+.wing-guide.attempted > span { flex: 1; }
+.wing-guide [data-action="restart-wing"] { width: 100%; background: var(--sel); color: var(--brand); }
+.wing-guide button:hover { opacity: .9; }
+
+.peek-pill {
+  width: 100%;
+  height: 100%;
+  gap: 6px;
+  border-radius: 16px;
+  color: var(--brand);
+  background: var(--panel);
+  border: 1px solid color-mix(in srgb, var(--brand) 44%, var(--line));
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.peek-pill:hover { background: var(--sel); }
+.docked-left .panes { padding: 3px 7px 10px; }
+.docked-left .grp { gap: 1px; padding: 2px 4px 2px 1px; border-radius: 7px; }
+.docked-left .grp-fold { width: 17px; }
+.docked-left .grp-main { gap: 7px; padding: 2px; }
+.docked-left .grp-main .face { --size: 22px; }
+.dock-group-detail { display: flex; align-items: center; min-width: 0; gap: 5px; color: var(--mut); }
+.dock-group-detail .grp-count { margin: 0; flex-shrink: 0; }
+.dock-group-detail .grp-count::after { content: " 人"; }
+.dock-group-detail .grp-host { margin: 0; max-width: 31%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dock-group-detail .grp-meta { margin: 0; font-size: 10px; }
+.dock-group-detail .grp-cta { margin-left: auto; font-size: 10px; }
+.docked-left .memberbox { margin-left: 8px; padding-left: 4px; }
+.docked-left .item { gap: 6px; padding: 5px; border-radius: 7px; }
+.docked-left .panefoot { padding: 0 5px; gap: 3px; }
+.docked-left .foot-btn { gap: 3px; padding: 3px; }
+.docked-left .search-overlay { border-radius: 0; padding: 5px; }
+.docked-left .search-hints { flex-wrap: wrap; }
+
+@media (max-width: 308px) {
+  .floater:not(.docked-left) .pin-btn span { display: none; }
+  .floater:not(.docked-left) .pin-btn { width: 24px; }
+  .docked-left .kbd { display: none; }
+}
+
+@media (max-width: 255px) {
+  .docked-left .grip { gap: 0; padding: 0 2px 0 6px; }
+  .docked-left .grip-actions { gap: 0; }
+  .docked-left .grip-title { font-size: 11.5px; letter-spacing: 0; }
+  .docked-left .grip .opt:not(.close-window) { width: 21px; }
+  .wing-tools button { padding: 0 2px; gap: 3px; }
+  .dock-group-detail { gap: 3px; }
+  .dock-group-detail .grp-host { max-width: 23%; }
+  .docked-left .panefoot .foot-btn .ic { display: none; }
+}
+
+@media (max-width: 208px) {
+  .docked-left .grip { flex-wrap: wrap; height: auto; padding-block: 4px; }
+  .docked-left .grip-title { min-width: 90px; }
+  .docked-left .grip-actions { flex-wrap: wrap; }
+  .docked-left .panefoot .line > .small { display: none; }
+  .wing-tools button .ic { display: none; }
+  .wing-guide { flex-wrap: wrap; }
+}
+
 .spin-icon.spinning {
   animation: spin 0.8s linear infinite;
 }
@@ -436,6 +604,13 @@ input:focus-visible {
   margin-left: auto;
 }
 
+.catalog-notice .grow {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
 /* Empty compact text */
 .empty-hint {
   font-size: 11.5px;
@@ -504,6 +679,17 @@ input:focus-visible {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--color);
+}
+
+.grp-host {
+  flex-shrink: 0;
+  max-width: 58%;
+  overflow-wrap: anywhere;
+  margin-left: 5px;
+  color: var(--mut);
+  white-space: normal;
+  font-size: 10px;
+  font-weight: 500;
 }
 
 .grp-count {
@@ -611,9 +797,11 @@ input:focus-visible {
 
 .remote-tag {
   display: inline-flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: center;
   padding: 0 5px;
-  height: 16px;
+  min-height: 16px;
   border-radius: 4px;
   background: var(--tag);
   color: var(--brand);
@@ -1040,3 +1228,159 @@ html[data-theme="light"] .toast.error {
     font-size: 10.5px;
   }
 }
+
+/* ============================================
+   PINNED INDICATORS, DIVIDER & CONTEXT MENU
+   ============================================ */
+.pin-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--pin-accent);
+  flex-shrink: 0;
+  margin-left: 4px;
+  opacity: 0.92;
+}
+
+.pin-mark .ic {
+  width: 11px;
+  height: 11px;
+  stroke-width: 2;
+}
+
+.grp.pinned-item {
+  border-color: var(--pin-border);
+  box-shadow: inset 2px 0 0 var(--pin-accent);
+}
+
+.grp.pinned-item.active {
+  border-color: color-mix(in srgb, var(--brand) 48%, transparent);
+}
+
+.item.pinned-item {
+  border-color: var(--pin-border);
+  background: color-mix(in srgb, var(--pin-bg) 42%, var(--panel));
+  box-shadow: inset 2px 0 0 var(--pin-accent);
+}
+
+.item.pinned-item:hover {
+  background: var(--glass);
+}
+
+.item.pinned-item.active {
+  background: var(--sel);
+  border-color: color-mix(in srgb, var(--brand) 42%, transparent);
+}
+
+.pinned-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 4px 7px;
+  color: var(--mut);
+  font-size: 9.5px;
+  letter-spacing: 0.2px;
+  opacity: 0.78;
+}
+
+.pinned-divider::before,
+.pinned-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.ctx-menu {
+  position: fixed;
+  min-width: 152px;
+  max-width: 220px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 12px 28px var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 40;
+}
+
+.ctx-item {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color);
+  gap: 7px;
+}
+
+.ctx-item:hover {
+  background: var(--glass);
+}
+
+.ctx-item.primary {
+  color: var(--pin-accent);
+  font-weight: 600;
+}
+
+.ctx-item.primary:hover {
+  background: var(--pin-bg);
+}
+
+.ctx-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--line);
+}
+
+/* Bottom edge double-click full-height zone (never intercepts mousedown resize) */
+.bottom-height-edge {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: 6px;
+  cursor: ns-resize;
+  z-index: 15;
+}
+
+.bottom-height-edge::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 1px;
+  width: 34px;
+  height: 2px;
+  transform: translateX(-50%);
+  border-radius: 99px;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+
+.bottom-height-edge:hover::after {
+  background: var(--line-strong);
+}
+
+/* ============================================
+   VIEW TABS AND DENSE GROUP ROWS
+   ============================================ */
+.tabs-row {
+  flex-shrink: 0;
+  padding: 7px 8px 6px;
+  border-bottom: 1px solid var(--line);
+}
+.docked-left .tabs-row { padding: 6px 6px 5px; }
+.panes .dk-sites { padding: 6px 2px 0; }
+
+/* The whole row opens the room, so the label only shows a state or a hint. */
+.grp-wrap { margin-bottom: 3px; }
+.grp:not(.active, .busy, .custom) [data-open-group] .grp-cta { display: none; }
+.grp-main .face { --size: 23px; }
+.grp > .dk-eye { right: 5px; }
+.item { min-height: 36px; margin-bottom: 1px; padding-block: 5px; }
+.memberbox .item .face { --size: 23px; }
+#searchHint.warn { color: var(--warn); }

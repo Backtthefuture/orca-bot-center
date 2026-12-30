@@ -19,8 +19,8 @@ func runBridgeChecks() {
         }
     }
 
-    func post(_ completion: @escaping () -> Void) {
-        client.postJSON(path: "/open-chat", body: ["fixture": true]) { result in
+    func post(_ path: String = "/open-chat", body: [String: Any] = ["fixture": true], _ completion: @escaping () -> Void) {
+        client.postJSON(path: path, body: body) { result in
             guard case .success = result else { exit(2) }
             completion()
         }
@@ -31,7 +31,18 @@ func runBridgeChecks() {
             // The next POST receives 401 and must reread the new file.
             post {
                 precondition(client.currentBridge?.token == "second")
-                client.startEventStream()
+                post("/pinned", body: ["kind": "group", "key": "db:g1", "action": "pin"]) {
+                    client.runOrcaCommand(.sidebar) { sidebar in
+                        precondition(sidebar)
+                        client.runOrcaCommand(.tasks) { tasks in
+                            precondition(tasks)
+                            client.runOrcaCommand(.search) { refused in
+                                precondition(!refused)
+                                client.startEventStream()
+                            }
+                        }
+                    }
+                }
             }
         }
     }

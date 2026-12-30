@@ -15,13 +15,18 @@ echo "==> Building $APP_NAME ..."
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$WEB_DEST"
 
-# 1. Compile native Swift AppKit + WKWebView host
+# 1. Compile native Swift AppKit + WKWebView host. Development and release checks
+# set BCC_STRICT=1. On a user's Mac a newer SDK may deprecate something, and a
+# mere warning must not stop the first launch.
 swiftc \
-  -O \
+  -O ${BCC_STRICT:+-warnings-as-errors} \
   -framework AppKit \
+  -framework Carbon \
   -framework WebKit \
   -framework Foundation \
   "$ROOT_DIR/swift/main.swift" \
+  "$ROOT_DIR/swift/WingBridge.swift" \
+  "$ROOT_DIR/swift/DockPresentation.swift" \
   -o "$BIN_PATH"
 
 # 2. Copy Info.plist and Web UI assets
@@ -30,6 +35,8 @@ cp "$ROOT_DIR/web/index.html" "$WEB_DEST/index.html"
 cp "$ROOT_DIR/web/styles.css" "$WEB_DEST/styles.css"
 cp "$ROOT_DIR/web/core.mjs" "$WEB_DEST/core.mjs"
 cp "$ROOT_DIR/web/membership.mjs" "$WEB_DEST/membership.mjs"
+cp "$ROOT_DIR/web/desk.mjs" "$WEB_DEST/desk.mjs"
+cp "$ROOT_DIR/web/desk.css" "$WEB_DEST/desk.css"
 cp "$ROOT_DIR/web/app.js" "$WEB_DEST/app.js"
 
 # 3. Generate native macOS AppIcon.icns (Deep Sea Night badge) if iconutil is available
@@ -126,10 +133,18 @@ SWIFT
   rm -rf "$TMP_ICON_DIR"
 fi
 
-# 4. Ad-hoc sign bundle so macOS accepts launch cleanly
-if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
-fi
+# 4. Sign the source fingerprint with the app. The worker must never start an
+# older GUI-only executable as a helper. Keep this list in FLOAT_SOURCES order.
+(
+  cd "$ROOT_DIR"
+  for source in build.sh swift/Info.plist swift/main.swift swift/WingBridge.swift \
+      swift/DockPresentation.swift web/index.html web/styles.css web/core.mjs web/membership.mjs web/desk.mjs web/desk.css web/app.js; do
+    printf '%s\0%s\0' "$source" "$(stat -f '%z' "$source")"
+    cat "$source"
+  done
+) | /usr/bin/shasum -a 256 | awk '{print $1}' > "$RESOURCES_DIR/FloatSource.sha256"
+/usr/bin/codesign --force --deep --sign - "$APP_DIR"
+/usr/bin/codesign --verify --deep --strict "$APP_DIR"
 
 echo "==> Built successfully: $APP_DIR"
 ls -lh "$BIN_PATH"

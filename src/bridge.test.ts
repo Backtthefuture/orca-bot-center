@@ -227,6 +227,52 @@ test('local bridge enforces loopback auth, rejects Origin header, serves snapsho
   await rm(dir, { recursive: true, force: true })
 })
 
+test('POST /orca-command requires a local bearer, no Origin and exactly one supported action', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bcc-commands-'))
+  const actions: string[] = []
+  const bridge = await startLocalBridge({
+    getSnapshot: async () => { throw new Error('Unexpected read') },
+    openChat: async () => ({ ok: false }),
+    openGroupChat: async () => ({ ok: false, targetType: 'group' }),
+    listChats: async () => ({ ok: true, chats: [] }),
+    getActiveWorkspaceId: () => null,
+    runOrcaCommand: async action => {
+      actions.push(action)
+      return { ok: true, action }
+    }
+  }, { discoveryFile: join(dir, 'bridge.json') })
+  try {
+    const url = 'http://127.0.0.1:' + bridge.port + '/orca-command'
+    const headers = { Authorization: 'Bearer ' + bridge.token, 'Content-Type': 'application/json' }
+    const post = (body: unknown, h: Record<string, string> = headers) =>
+      fetch(url, { method: 'POST', headers: h, body: JSON.stringify(body) })
+    const valid = { action: 'sidebar.left.toggle' }
+    assert.equal((await post(valid, {})).status, 401)
+    assert.equal((await post(valid, { Authorization: 'Bearer invalid' })).status, 401)
+    for (const Origin of ['null', 'https://example.org', '']) {
+      assert.equal((await post(valid, { ...headers, Origin })).status, 403)
+    }
+    assert.equal((await fetch(url, { headers })).status, 404)
+    for (const body of [null, 12, [], {}, { action: ['view.tasks'] }, { action: 'workspace.rename' },
+      { action: 'sidebar.right.toggle' }, { action: 'view.tasks ' }, { ...valid, payload: 1 }]) {
+      const response = await post(body)
+      assert.equal(response.status, 400)
+      assert.deepEqual(await response.json(), { ok: false, error: 'unsupported_action' })
+    }
+    assert.deepEqual(actions, [])
+    const allowed = ['sidebar.left.toggle', 'view.tasks', 'sidebar.search.toggle']
+    for (const action of allowed) {
+      const response = await post({ action })
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), { ok: true, action })
+    }
+    assert.deepEqual(actions, allowed)
+  } finally {
+    await bridge.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('SSE sends full assets per new client, omits unchanged data, and resends changed or removed images', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'bcc-bridge-assets-'))
   const assets: Record<string, string> = { a: 'data:image/png;base64,AA==', b: 'data:image/png;base64,BB==' }
@@ -311,6 +357,7 @@ test('startup and status never open the app, concurrent cold clicks share one ex
   const worker = await mountWorker({
     default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
       enablePolling: false,
+      findFloatApp: async () => '/fixture.app',
       launchFloatApp: async (args) => {
         launches.push(args)
         await new Promise((resolve) => setImmediate(resolve))
@@ -342,6 +389,7 @@ test('only a live float SSE connection receives expand and drives sidebar status
       enablePolling: false,
       enableLocalBridge: true,
       bridgeDiscoveryFile: discoveryFile,
+      findFloatApp: async () => '/fixture.app',
       launchFloatApp: async (args) => {
         launches.push(args)
         return { ok: true, appPath: '/Applications/Bot指挥台小窗.app' }
@@ -385,7 +433,8 @@ test('only a live float SSE connection receives expand and drives sidebar status
     }
 
     const observer = await subscribe('')
-    assert.deepEqual(await status(), { connected: false })
+    assert.equal((await status()).phase, 'opening')
+    assert.equal((await status()).connected, false)
     await open()
     assert.equal(launches.length, 2)
     const first = await subscribe('?client=float')
@@ -412,7 +461,8 @@ test('only a live float SSE connection receives expand and drives sidebar status
     assert.deepEqual(await status(), { connected: false })
     const health = await (await fetch(url + '/health', { headers })).json() as { floatConnected: boolean }
     assert.equal(health.floatConnected, false)
-    assert.deepEqual(worker.posts.map(({ event, payload }) => [event, payload]), [
+    assert.equal(worker.posts.filter(p => (p.payload as { phase?: string }).phase === 'opening').length, 2)
+    assert.deepEqual(worker.posts.filter(p => !(p.payload as { phase?: string }).phase).map(({ event, payload }) => [event, payload]), [
       ['bots.floatWindowChanged', { connected: true }],
       ['bots.floatWindowChanged', { connected: false }]
     ])
@@ -439,6 +489,7 @@ test('worker integrates local bridge, tracks activeWorkspaceId, and handles bots
           enablePolling: false,
           enableLocalBridge: true,
           bridgeDiscoveryFile: discoveryFile,
+          findFloatApp: async () => '/fixture.app',
           launchFloatApp: async () => {
             launched += 1
             return { ok: true, appPath: '/Applications/Bot指挥台小窗.app' }
@@ -549,6 +600,172 @@ test('worker integrates local bridge, tracks activeWorkspaceId, and handles bots
     assert.deepEqual(worker.host.callsOf('workspace.open'), [{ workspaceId: 'folder:grp-ws-1' }, { workspaceId: 'folder:bot-ws-1' }])
     assert.deepEqual(worker.refusals, [])
   } finally {
+    await worker.deactivate()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('first explicit click starts one background build, reports failure and supports retry, worker destruction prevents launch', async () => {
+  let attempts = 0
+  let launches = 0
+  let settle: (value: string) => void = () => {}
+  let reject: (reason: Error) => void = () => {}
+  let signal: AbortSignal | undefined
+  const mount = () => mountWorker({
+    default: (orca: OrcaWorkerApi) => activateWithDeps(orca, {
+      enablePolling: false,
+      findFloatApp: async () => null,
+      buildFloatApp: async options => {
+        attempts++
+        signal = options?.signal
+        options?.progress?.('小窗构建中…')
+        return new Promise<string>((resolve, fail) => { settle = resolve; reject = fail })
+      },
+      launchFloatApp: async (args, path) => {
+        launches++
+        assert.deepEqual(args, ['--mode', 'float'])
+        assert.equal(path, '/cache/app')
+        return { ok: true }
+      }
+    }),
+    deactivate
+  })
+  const worker = await mount()
+  const open = () => worker.request('bots.openFloatWindow')
+  const status = () => worker.request('bots.floatWindowStatus')
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  try {
+    assert.deepEqual(await status(), { connected: false })
+    assert.equal(attempts, 0)
+    const result = await Promise.all([open(), open()])
+    assert.deepEqual(result.map(r => r.via), ['building', 'building'])
+    assert.equal((await status()).phase, 'building')
+    await open()
+    assert.equal(attempts, 1)
+    reject(Error('private diagnostic'))
+    await tick()
+    assert.equal((await status()).phase, 'failed')
+    assert.ok(!(await status()).message?.includes('private'))
+    assert.equal(launches, 0)
+    await open()
+    assert.equal(attempts, 2)
+    settle('/cache/app')
+    await tick()
+    assert.equal(launches, 1)
+    assert.equal((await status()).phase, 'opening')
+  } finally { await worker.deactivate() }
+  const disposed = await mount()
+  await disposed.request('bots.openFloatWindow')
+  await disposed.deactivate()
+  assert.ok(signal?.aborted)
+  settle('/cache/app')
+  await tick()
+  assert.equal(launches, 1)
+})
+
+test('local bridge POST /pinned enforces auth and Origin, updates worker storage, and broadcasts snapshot to sidebar and SSE', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'bcc-bridge-pinned-'))
+  const discoveryFile = join(dir, 'bridge.json')
+  const worker = await mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) =>
+        activateWithDeps(orca, {
+          enablePolling: false,
+          enableLocalBridge: true,
+          bridgeDiscoveryFile: discoveryFile,
+          readLocalIdentities: async () => [{ id: 'b1', name: '甲' }, { id: 'b2', name: '乙' }],
+          readLocalBotMeta: async () => ({ byId: new Map(), byName: new Map() }),
+          readMascotAssets: async () => new Map(),
+          readDbBotGroups: async () => [
+            {
+              id: 'db:g1', rawId: 'g1', name: '一组', icon: '👥', host: 'local',
+              folder: null, folderWorkspaceId: 'ws-1', memberKeys: ['b1'], memberSessions: [],
+              latestPreview: null, latestAuthor: null, lastActivityAt: null
+            },
+            {
+              id: 'db:g2', rawId: 'g2', name: '二组', icon: '👥', host: 'local',
+              folder: null, folderWorkspaceId: 'ws-2', memberKeys: [], memberSessions: [],
+              latestPreview: null, latestAuthor: null, lastActivityAt: null
+            }
+          ],
+          runOrcaCli: async (args) => {
+            if (args[0] === 'bot' && args[1] === 'list') {
+              return JSON.stringify({
+                ok: true,
+                result: {
+                  bots: [
+                    { id: 'b1', name: '甲', agent: 'codex', paused: false },
+                    { id: 'b2', name: '乙', agent: 'claude', paused: false }
+                  ]
+                }
+              })
+            }
+            return JSON.stringify({ ok: true, result: { worktrees: [] } })
+          }
+        }),
+      deactivate
+    },
+    {
+      host: mockHost({
+        results: { 'agents.list': { agents: [] }, 'statusBar.update': { ok: true } }
+      })
+    }
+  )
+
+  const ac = new AbortController()
+  const timeout = setTimeout(() => ac.abort(), 5000)
+  try {
+    let info: BridgeDiscoveryInfo | null = null
+    for (let i = 0; i < 40; i++) {
+      try {
+        info = JSON.parse(await readFile(discoveryFile, 'utf8')) as BridgeDiscoveryInfo
+        break
+      } catch {
+        await new Promise((r) => setTimeout(r, 25))
+      }
+    }
+    assert.ok(info)
+    const baseUrl = `http://127.0.0.1:${info.port}`
+
+    // Unauthenticated & Origin-bearing requests rejected
+    assert.equal((await fetch(`${baseUrl}/pinned`, { method: 'POST', body: '{}' })).status, 401)
+    assert.equal((await fetch(`${baseUrl}/pinned`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${info.token}`, Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'group', key: 'db:g2', action: 'pin' })
+    })).status, 403)
+
+    // Subscribe to SSE before pinning
+    const sse = await fetch(`${baseUrl}/events?client=float`, {
+      headers: { Authorization: `Bearer ${info.token}` },
+      signal: ac.signal
+    })
+    const reader = sse.body!.getReader()
+    const decoder = new TextDecoder()
+    assert.ok(decoder.decode((await reader.read()).value).includes(': connected'))
+
+    // Pin group g2 via HTTP bridge
+    const res = await fetch(`${baseUrl}/pinned`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${info.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind: 'group', key: 'db:g2', action: 'pin' })
+    })
+    assert.equal(res.status, 200)
+    const json = await res.json() as { ok: boolean; pinnedTargets: { groups: string[]; bots: string[] }; snapshot?: BotsSnapshot }
+    assert.equal(json.ok, true)
+    assert.deepEqual(json.pinnedTargets, { groups: ['db:g2'], bots: [] })
+    assert.deepEqual(json.snapshot?.groups.map((g) => g.id), ['db:g2', 'db:g1'])
+
+    // SSE receives updated snapshot with pinnedTargets
+    const sseChunk = decoder.decode((await reader.read()).value)
+    assert.ok(sseChunk.includes('event: snapshot'))
+    assert.ok(sseChunk.includes('"groups":["db:g2"]'))
+
+    // Sidebar also received bots.updated broadcast
+    assert.ok(worker.posts.some((p) => p.event === 'bots.updated'))
+  } finally {
+    clearTimeout(timeout)
+    ac.abort()
     await worker.deactivate()
     await rm(dir, { recursive: true, force: true })
   }

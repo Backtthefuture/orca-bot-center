@@ -8,6 +8,7 @@ import {
   botSubtitle,
   buildOpenBotRequest,
   buildOpenGroupRequest,
+  buildOpenNeedRequest,
   computeMiniWindowHeight,
   createInitialState,
   cycleThemePref,
@@ -20,21 +21,40 @@ import {
   getMiniItems,
   getNodeSummary,
   getOtherBots,
-  getWaitingBots,
+  getPinnedTargets,
+  initialSearchIndex,
   isBotActive,
+  isBotPinned,
   isGroupActive,
   isGroupCollapsed,
+  isGroupPinned,
+  membershipPending,
+  overview,
+  pinnedBotIndex,
+  pinnedGroupIndex,
   resolveAvatarUrl,
   resolveEffectiveTheme,
   searchTargets,
+  sortBotsForDisplay,
   themePrefLabel,
-  updateWorkspaceFocus
+  updateWorkspaceFocus,
+  wingCommand,
+  wingState,
+  windowState
 } from './core.mjs'
+import { deskTabs, findNeed, markSeen, moveHit, needsOf, needsQueue, needsTitle, needTarget, peekButton, renderNeed, renderNeeds,
+  renderPeek, sectionTitle, siteChips, staleNote, unseenKeys } from './desk.mjs'
 
 const ICONS = {
   pull: 'M7 7h.2m4.8 0h.2M7 12h.2m4.8 0h.2M7 17h.2m4.8 0h.2',
   pin: 'M14 3l7 7M13 4 6 9l-2-1-1 2 10 10 2-1-1-3 6-7M8.5 15.5 3 21',
-  minus: 'M5 12h14',
+  arrowUp: 'M12 19V5M5 12l7-7 7 7',
+  copy: 'M9 9h10v10H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+  external: 'M14 5h5v5M10 14 19 5M19 14v5H5V5h5',
+  collapse: 'M4 4h4v16H4zM20 12h-8m4-4-4 4 4 4',
+  sidebar: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM9 4v16M6 8v8',
+  detach: 'M10 6V4h10v10h-2M4 9h11v11H4z',
+  tasks: 'M3 6l2 2 4-5m3 3h9M3 16l2 2 4-5m3 3h9',
   expand: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
   search: 'M20 20l-5-5M17 10a7 7 0 1 0-14 0 7 7 0 1 0 14 0',
   group: 'M3 19v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1M12.5 7.5a3.5 3.5 0 1 0-7 0 3.5 3.5 0 1 0 7 0M16 5a3 3 0 0 1 0 6m2 3a4 4 0 0 1 3 4v1',
@@ -80,6 +100,10 @@ const state = createInitialState({
 let refreshing = false
 let toastTimer = null
 let lastMiniHeight = 0
+let savedPaneScroll = 0
+let dragOrigin = null
+let pinRequestSeq = 0
+let contextMenuState = null
 
 const elApp = document.getElementById('app')
 const elToast = document.getElementById('toast')
@@ -122,8 +146,166 @@ function syncNotice() {
   if (slot && (slot.firstChild || state.inlineNotice)) slot.innerHTML = noticeHtml()
 }
 
+import { canOpenRoom, catalogNotices, catalogText, findRoom, hostTitles, roomHint, roomKey } from './membership.mjs'
+
+function renderPinMark(title = '已置顶') {
+  return `<span class="pin-mark" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}">${ic('pin', 'xs')}</span>`
+}
+
+function renderPinnedDivider() {
+  return `<div class="pinned-divider" aria-hidden="true"><span>以上已置顶</span></div>`
+}
+
+function renderListWithPinnedDivider(items, isPinnedFn, renderItemFn) {
+  let html = ''
+  let sawPinned = false
+  let insertedDivider = false
+  for (const item of items) {
+    const pinned = isPinnedFn(item)
+    if (pinned) {
+      sawPinned = true
+    } else if (sawPinned && !insertedDivider) {
+      html += renderPinnedDivider()
+      insertedDivider = true
+    }
+    html += renderItemFn(item)
+  }
+  return html
+}
+
+function closeContextMenu() {
+  if (!contextMenuState) return
+  contextMenuState = null
+  const existing = document.getElementById('bccContextMenu')
+  if (existing) existing.remove()
+}
+
+function copyBotMention(bot) {
+  if (!bot?.name) return
+  const text = `@${bot.name} `
+  postNative('copyText', { text })
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    void navigator.clipboard.writeText(text).catch(() => {})
+  }
+  showToast(`已复制 @${bot.name}`)
+}
+
+function requestPinnedUpdate(kind, key, action, label) {
+  if (!key) return
+  pinRequestSeq += 1
+  postNative('updatePinned', {
+    payload: { kind, key, action },
+    pinRequestSeq
+  })
+  if (action === 'pin') showToast(`已置顶「${label}」`)
+  else if (action === 'unpin') showToast(`已取消置顶「${label}」`)
+  else if (action === 'moveTop') showToast(`已将「${label}」移到置顶最前`)
+}
+
+function buildGroupContextItems(group) {
+  const pinnedList = getPinnedTargets(state.snapshot).groups
+  const pinIdx = pinnedGroupIndex(state.snapshot, group)
+  const pinned = pinIdx >= 0
+  const collapsed = isGroupCollapsed(state, group.id)
+  const items = [
+    {
+      id: pinned ? 'unpin' : 'pin',
+      label: pinned ? '取消置顶' : '置顶群组',
+      icon: 'pin',
+      primary: true
+    }
+  ]
+  if (pinned && pinnedList.length >= 2 && pinIdx > 0) {
+    items.push({ id: 'moveTop', label: '移到置顶最前', icon: 'arrowUp' })
+  }
+  items.push({ sep: true })
+  if (canOpenRoom(group)) {
+    items.push({ id: 'openGroup', label: '打开群工作区', icon: 'external' })
+  }
+  items.push({ id: 'toggleCollapse', label: collapsed ? '展开成员' : '收起成员', icon: collapsed ? 'down' : 'right' })
+  return items
+}
+
+function buildBotContextItems(bot) {
+  const pinnedList = getPinnedTargets(state.snapshot).bots
+  const pinIdx = pinnedBotIndex(state.snapshot, bot)
+  const pinned = pinIdx >= 0
+  const items = [
+    {
+      id: pinned ? 'unpin' : 'pin',
+      label: pinned ? '取消置顶' : '置顶 Bot',
+      icon: 'pin',
+      primary: true
+    }
+  ]
+  if (pinned && pinnedList.length >= 2 && pinIdx > 0) {
+    items.push({ id: 'moveTop', label: '移到置顶最前', icon: 'arrowUp' })
+  }
+  items.push({ sep: true })
+  items.push({ id: 'openBot', label: '打开主会话', icon: 'external' })
+  items.push({ id: 'copyMention', label: '复制 @Bot名', icon: 'copy' })
+  return items
+}
+
+function openContextMenu(kind, target, clientX, clientY) {
+  closeContextMenu()
+  const items = kind === 'group' ? buildGroupContextItems(target) : buildBotContextItems(target)
+  contextMenuState = { kind, target }
+
+  const menu = document.createElement('div')
+  menu.id = 'bccContextMenu'
+  menu.className = 'ctx-menu'
+  menu.setAttribute('role', 'menu')
+  menu.innerHTML = items.map((item) => {
+    if (item.sep) return '<div class="ctx-sep" role="separator"></div>'
+    return `<button type="button" class="ctx-item ${item.primary ? 'primary' : ''}" role="menuitem" data-ctx-action="${escapeHtml(item.id)}">
+      ${ic(item.icon, 'xs')}
+      <span>${escapeHtml(item.label)}</span>
+    </button>`
+  }).join('')
+
+  document.body.appendChild(menu)
+  const rect = menu.getBoundingClientRect()
+  const pad = 6
+  const left = Math.max(pad, Math.min(clientX, window.innerWidth - rect.width - pad))
+  const top = Math.max(pad, Math.min(clientY, window.innerHeight - rect.height - pad))
+  menu.style.left = `${left}px`
+  menu.style.top = `${top}px`
+
+  menu.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-ctx-action]')
+    if (!btn || !contextMenuState) return
+    ev.stopPropagation()
+    const action = btn.getAttribute('data-ctx-action')
+    const { kind: k, target: t } = contextMenuState
+    closeContextMenu()
+
+    if (k === 'group') {
+      const gKey = roomKey(t)
+      if (action === 'pin' || action === 'unpin' || action === 'moveTop') {
+        requestPinnedUpdate('group', gKey, action, t.name)
+      } else if (action === 'openGroup') {
+        triggerOpenGroup(t)
+      } else if (action === 'toggleCollapse') {
+        state.collapsedGroups[t.id] = !isGroupCollapsed(state, t.id)
+        saveCollapsedGroups(state.collapsedGroups)
+        render(true)
+      }
+    } else if (k === 'bot') {
+      const bKey = botKey(t)
+      if (action === 'pin' || action === 'unpin' || action === 'moveTop') {
+        requestPinnedUpdate('bot', bKey, action, t.name)
+      } else if (action === 'openBot') {
+        triggerOpenBot(t)
+      } else if (action === 'copyMention') {
+        copyBotMention(t)
+      }
+    }
+  })
+}
+
 function targetAttributes(item, busy) {
-  return `data-workspace-id="${escapeHtml(normalizeWorkspaceId(item.folderWorkspaceId))}" aria-busy="${busy}"`
+  return `data-workspace-id="${escapeHtml(normalizeWorkspaceId(item.ambiguousWorkspace ? '' : item.folderWorkspaceId))}" aria-busy="${busy}"`
 }
 
 // Keep every avatar node (including duplicate waiting/group rows) mounted
@@ -143,7 +325,7 @@ function syncOpenIndicators() {
     const label = button.querySelector('[data-status-label]')
     if (label) label.textContent = busy ? '切入中…' : label.dataset.statusLabel
     const cta = button.querySelector('.grp-cta')
-    if (cta && !row.classList.contains('custom')) cta.textContent = busy ? '切入中…' : active ? '当前群聊' : '进群聊 ↗'
+    if (cta && !row.classList.contains('custom')) cta.textContent = busy ? '切入中…' : active ? '当前工作区' : '群工作区 ↗'
   }
 }
 
@@ -173,14 +355,18 @@ function renderGroupAvatar(miniTag = '') {
 
 function renderBotRow(bot, options = {}) {
   const key = botKey(bot)
+  // The same Bot can be on screen more than once. Preview only the row asked for.
+  const peekKey = `${options.scope || 'list'}|${key}`
+  const peeking = state.peekKey === peekKey
   const active = isBotActive(bot, displayWorkspaceId(state))
   const busy = state.busyTargetKey === `bot::${key}`
+  const pinned = isBotPinned(state.snapshot, bot)
   const tone = botStatusTone(bot)
   const label = botStatusLabel(bot)
   const sub = botSubtitle(bot, options)
   const cardCls = options.waitingCard ? 'waiting-card' : ''
   const remoteBadge = bot.isRemote
-    ? `<span class="remote-tag">远端 · ${escapeHtml(bot.hostLabel || bot.host)}</span>`
+    ? `<span class="remote-tag" title="${escapeHtml(bot.hostLabel || bot.host)}">${escapeHtml(bot.hostShort || bot.hostLabel || bot.host)}</span>`
     : ''
   const subText = options.showWaitingContext && bot.activeSessionTitle
     ? escapeHtml(bot.activeSessionTitle)
@@ -188,11 +374,12 @@ function renderBotRow(bot, options = {}) {
       ? '等待你的回应'
       : ''
 
-  return `<button type="button" class="item ${cardCls} ${active ? 'active' : ''} ${busy ? 'busy' : ''}" data-open-bot="${escapeHtml(key)}" ${targetAttributes(bot, busy)} title="${escapeHtml(bot.name)}${bot.isRemote ? ` · 远端 ${escapeHtml(bot.hostLabel || bot.host)}` : ' · 本机'} · ${escapeHtml(label)}">
+  return `<div class="dk-row"><button type="button" class="item ${cardCls} ${pinned ? 'pinned-item' : ''} ${active ? 'active' : ''} ${busy ? 'busy' : ''}" data-open-bot="${escapeHtml(key)}" ${targetAttributes(bot, busy)} title="${escapeHtml(bot.name)}${pinned ? ' · 已置顶' : ''}${bot.isRemote ? ` · 远端 ${escapeHtml(bot.hostLabel || bot.host)}` : ' · 本机'} · ${escapeHtml(label)}">
     ${renderBotAvatar(bot, false)}
     <span class="item-body">
       <span class="line" style="gap:5px">
         <span class="item-name trim">${escapeHtml(bot.name)}</span>
+        ${pinned ? renderPinMark('已置顶 Bot') : ''}
         ${bot.unread ? '<i class="unread-pill" title="有未读更新"></i>' : ''}
       </span>
       ${(remoteBadge || subText) ? `<span class="item-sub trim">${remoteBadge}${subText ? `<span class="trim">${subText}</span>` : ''}</span>` : (sub && !bot.isRemote ? `<span class="item-sub trim">${escapeHtml(sub)}</span>` : '')}
@@ -201,55 +388,79 @@ function renderBotRow(bot, options = {}) {
       <i class="dot"></i>
       <span data-status-label="${escapeHtml(label)}">${escapeHtml(busy ? '切入中…' : label)}</span>
     </span>
-  </button>`
+  </button>${peekButton(peekKey, peeking, bot.name)}</div>${peeking ? renderPeek(bot, { needs: needsOf(state.snapshot, bot) }) : ''}`
+}
+
+function renderNeedCard(need, compact = false) {
+  const bot = getAllBots(state.snapshot).find(b => b.id === need.botId && b.host === need.host)
+  return renderNeed(need, { compact, face: bot ? renderBotAvatar(bot) : '',
+    hostShort: need.host === 'local' ? '' : bot?.hostShort || '' })
 }
 
 function renderGroupBlock(group) {
   const collapsed = isGroupCollapsed(state, group.id)
   const active = isGroupActive(group, displayWorkspaceId(state))
   const busy = state.busyTargetKey === `group::${group.id}`
+  const pinned = isGroupPinned(state.snapshot, group)
+  const peekKey = `group|${group.id}`
+  const peeking = state.peekKey === peekKey
   const isCustom = group.source === 'custom'
   const members = Array.isArray(group.bots) ? group.bots : []
   const workingCount = members.filter((b) => b.status === 'working').length
   const waitingCount = members.filter((b) => b.status === 'waiting').length
+  const available = canOpenRoom(group)
   const metaParts = []
+  if (group.unresolvedMembers) metaParts.push(`${group.unresolvedMembers} 位待确认`)
+  if (!available && !isCustom) metaParts.push(catalogText[group.catalogStatus] === '已同步' ? '工作区待确认' : catalogText[group.catalogStatus] || '等待同步')
   if (waitingCount > 0) metaParts.push(`${waitingCount} 待确认`)
   if (workingCount > 0) metaParts.push(`${workingCount} 工作中`)
-  const ctaText = busy ? '切入中…' : isCustom ? '分组' : active ? '当前群聊' : '进群聊 ↗'
+  const ctaText = busy ? '切入中…' : isCustom ? '分组' : !available ? '左侧栏打开' : active ? '当前工作区' : '群工作区 ↗'
+  const docked = state.mode === 'dock-left'
+  const membersAndHost = `<span class="grp-count">${members.length}</span>${isCustom ? '' :
+    `<span class="grp-host" title="${escapeHtml(group.hostLabel)}">${escapeHtml(group.hostShort)}</span>`}`
+  const meta = metaParts.length ? `<span class="grp-meta trim" title="${escapeHtml(metaParts.join(' · '))}">${escapeHtml(metaParts.join(' · '))}</span>` : ''
+  const cta = `<span class="grp-cta">${escapeHtml(ctaText)}</span>`
 
-  return `<div class="grp-wrap">
-    <div class="grp ${active ? 'active' : ''} ${busy ? 'busy' : ''} ${isCustom ? 'custom' : ''}">
+  return `<div class="grp-wrap" data-group-id="${escapeHtml(group.id)}">
+    <div class="grp dk-row ${pinned ? 'pinned-item' : ''} ${active ? 'active' : ''} ${busy ? 'busy' : ''} ${isCustom ? 'custom' : ''}">
       <button type="button" class="grp-fold" data-toggle-group="${escapeHtml(group.id)}" aria-expanded="${!collapsed}" aria-label="${collapsed ? '展开群成员' : '折叠群成员'}" title="${collapsed ? '展开成员列表' : '收起成员列表'}">
         ${ic(collapsed ? 'right' : 'down', 'sm')}
       </button>
-      <button type="button" class="grp-main" data-open-group="${escapeHtml(group.id)}" ${targetAttributes(group, busy)} title="${isCustom ? '自定义分组（无共享群聊）' : `进入「${escapeHtml(group.name)}」群聊，可在「群组设置」中添加 Bot`}">
+      <button type="button" class="grp-main" ${available ? `data-open-group="${escapeHtml(group.id)}"` :
+        isCustom ? `data-toggle-group="${escapeHtml(group.id)}"` : `data-room-hint="${escapeHtml(roomHint(group))}"`}
+        ${targetAttributes(group, busy)} title="${escapeHtml(isCustom ? '自定义分组' : available ?
+          `打开「${group.hostLabel}」的「${group.name}」群工作区` : roomHint(group))}">
         ${renderGroupAvatar()}
         <span class="item-body">
           <span class="line" style="gap:0">
             <span class="grp-name trim">${escapeHtml(group.name)}</span>
-            <span class="grp-count">${members.length}</span>
+            ${pinned ? renderPinMark('已置顶群组') : ''}
+            ${docked ? '' : membersAndHost}
           </span>
-          ${metaParts.length > 0 ? `<span class="grp-meta trim">${escapeHtml(metaParts.join(' · '))}</span>` : ''}
+          ${docked ? `<span class="dock-group-detail">${membersAndHost}${meta}${cta}</span>` : meta}
         </span>
-        <span class="grp-cta">${escapeHtml(ctaText)}</span>
+        ${docked ? '' : cta}
       </button>
+      ${peekButton(peekKey, peeking, group.name)}
     </div>
-    ${!collapsed && members.length > 0 ? `<div class="memberbox">${members.map((m) => renderBotRow(m, { showWaitingContext: m.status === 'waiting' })).join('')}</div>` : ''}
+    ${peeking ? renderPeek(group, { kind: 'group' }) : ''}
+    ${!collapsed && members.length > 0 ? `<div class="memberbox">${renderListWithPinnedDivider(members, (m) => isBotPinned(state.snapshot, m), (m) => renderBotRow(m, { scope: group.id, showWaitingContext: m.status === 'waiting' }))}</div>` : ''}
   </div>`
 }
 
 function renderNodesPopover(summary) {
   if (!state.nodesPopoverOpen) return ''
+  const titles = hostTitles([...summary.onlineHosts, ...summary.offlineHosts])
   const rows = [
     ...summary.onlineHosts.map((h) => ({
-      label: h.isRemote ? `${h.label}（远端）` : `${h.label}（本机）`,
-      sub: `${h.count} 个 Bot`,
+      label: h.isRemote ? `${titles.get(h.id)}（远端）` : `${titles.get(h.id)}（本机）`,
+      sub: `${h.count} 个 Bot${h.catalogStatus ? ' · 群目录' + catalogText[h.catalogStatus] : ''}${h.workspaceStatus === 'unavailable' ? ' · 工作区待同步' : ''}`,
       badge: '在线',
       tone: 'ok'
     })),
     ...summary.offlineHosts.map((h) => ({
-      label: `${h.label}（远端）`,
-      sub: '当前不可达 · 不计入空闲',
+      label: `${titles.get(h.id)}（远端）`,
+      sub: '当前不可达 · 暂停跳转',
       badge: '离线',
       tone: 'warn'
     }))
@@ -274,17 +485,20 @@ function renderNodesPopover(summary) {
 
 function renderSearchRows() {
   const matches = searchTargets(state.snapshot, state.searchQuery)
-  if (state.searchIndex >= matches.length) state.searchIndex = Math.max(0, matches.length - 1)
+  if (state.searchIndex >= matches.length) state.searchIndex = matches.length - 1
 
   return matches.length === 0
     ? `<div class="search-empty">没有找到匹配项<br><span class="sub">试试输入 Bot 名称、群组名或节点名</span></div>`
     : matches.map((m, idx) => {
         const selected = idx === state.searchIndex
         const avatar = m.kind === 'group' ? renderGroupAvatar() : renderBotAvatar(m.bot, false)
-        return `<button type="button" class="search-row ${selected ? 'selected' : ''}" data-search-pick="${idx}">
+        return `<button type="button" class="search-row ${selected ? 'selected' : ''} ${m.pinned ? 'pinned-item' : ''}" data-search-pick="${idx}">
           ${avatar}
           <span class="item-body">
-            <span class="item-name trim">${escapeHtml(m.title)}</span>
+            <span class="line" style="gap:4px">
+              <span class="item-name trim">${escapeHtml(m.title)}</span>
+              ${m.pinned ? renderPinMark('已置顶') : ''}
+            </span>
             <span class="item-sub ${m.bot?.groupNames?.length > 1 ? 'memberships' : 'trim'}" title="${escapeHtml(m.subtitle)}">${escapeHtml(m.subtitle)}</span>
           </span>
           <span class="item-status ${m.tone}">
@@ -293,6 +507,11 @@ function renderSearchRows() {
           </span>
         </button>`
       }).join('')
+}
+
+function searchHint() {
+  return state.searchQuery.trim() && state.searchIndex < 0 && searchTargets(state.snapshot, state.searchQuery).length > 1
+    ? '有多个匹配，先用 ↑↓ 选中' : '↑↓ 选择 · ⏎ 直达'
 }
 
 function renderSearchOverlay() {
@@ -306,10 +525,10 @@ function renderSearchOverlay() {
         </div>
         <div class="search-box">
           ${ic('search', 'sm')}
-          <input id="quickSearchInput" type="search" autocomplete="off" value="${escapeHtml(state.searchQuery)}" placeholder="搜 Bot / 群组 / 节点（如 100.115）…" />
+          <input id="quickSearchInput" type="search" autocomplete="off" value="${escapeHtml(state.searchQuery)}" placeholder="名称、群组、节点或拼音首字母…" />
         </div>
         <div class="search-hints">
-          <span>↑↓ 选择 · ⏎ 直达</span>
+          <span id="searchHint">${searchHint()}</span>
           <span>Esc 关闭</span>
         </div>
       </div>
@@ -324,14 +543,95 @@ function closeWindowButton(style) {
   </button>`
 }
 
+function renderWingTools() {
+  const nativeTip = state.showPermissionGuide ? '暂时让出位置，查看原生栏' : '展开或收起 Orca 原生左侧栏'
+  return `<nav class="wing-tools" aria-label="Orca 快捷操作">
+    <button type="button" data-action="native-sidebar" aria-label="原生栏" title="${nativeTip}">${ic('sidebar', 'sm')}原生栏</button>
+    <button type="button" data-action="orca-tasks" aria-label="任务" title="打开 Orca 任务">${ic('tasks', 'sm')}任务</button>
+    <button type="button" data-action="orca-search" aria-label="Orca 搜索" title="切换 Orca 搜索栏">${ic('search', 'sm')}搜索</button>
+  </nav>${state.showPermissionGuide ? `<section class="wing-guide${state.permissionAttempted ? ' attempted' : ''}">
+    <span title="也可手动向右拖动 Orca 左边缘，给指挥台留出空间">开启自动让位<span>即可 0 遮挡并排</span></span>
+    <button type="button" data-action="enable-wing" title="开启自动让位，前往辅助功能设置">开启权限</button>
+    ${state.permissionAttempted ? '<button type="button" data-action="restart-wing" title="立即重检，仍未生效时重新打开当前小窗">已开启？重检并重启小窗</button>' : ''}
+  </section>` : state.showLayoutRetry ? `<section class="wing-guide">
+    <span>请退出全屏或留足窗口宽度</span>
+    <button type="button" data-action="retry-wing" title="重新检测窗口并尝试并排">立即并排</button>
+  </section>` : ''}`
+}
+
+// Hosts with Bots, for the filter. A client-only computer has nothing to filter.
+function sites() {
+  const badges = new Map(getAllBots(state.snapshot).map(b => [b.host, b.hostShort]))
+  return (state.snapshot?.hosts || []).filter(h => h.count > 0).map(h => ({ id: h.id, label: badges.get(h.id) || h.label }))
+}
+
+function renderSites() {
+  const list = sites()
+  if (state.site !== 'all' && !list.some(h => h.id === state.site)) state.site = 'all'
+  return siteChips(list, state.site)
+}
+
+const onSite = (item) => state.site === 'all' || (item.host || 'local') === state.site
+
+function renderHomeTab(docked) {
+  const { waiting, working, groups, pinned, queue } = overview(state.snapshot)
+  const total = queue.recent.length + queue.older.length
+  let html = ''
+  if (waiting.length || total) {
+    html += sectionTitle('等我', waiting.length ? `${waiting.length} 个 Bot 停下来等确认` : '')
+    html += waiting.map(b => renderBotRow(b, { scope: 'waiting', waitingCard: true, showWaitingContext: true })).join('')
+    html += renderNeeds(state.snapshot, { limit: 3, draw: renderNeedCard })
+  }
+  if (working.length) {
+    html += sectionTitle('工作中', `${working.length} 个`)
+    html += working.map(b => renderBotRow(b, { scope: 'working', showWaitingContext: true })).join('')
+  }
+  if (groups.length) {
+    const customCount = groups.filter((g) => g.source === 'custom').length
+    html += sectionTitle('群组', `${groups.length - customCount} 个群聊${customCount ? ` · ${customCount} 个自定义组` : ''}`)
+    html += renderListWithPinnedDivider(groups, (g) => isGroupPinned(state.snapshot, g), (g) => renderGroupBlock(g))
+  }
+  if (pinned.length) {
+    html += sectionTitle('常用 Bot', '右键可置顶')
+    html += pinned.map(b => renderBotRow(b, { scope: 'pinned' })).join('')
+  }
+  const count = getAllBots(state.snapshot).length
+  return html + `<button type="button" class="dk-more" data-tab="bots">${count ? `浏览全部 ${count} 个 Bot` : '还没有读到 Bot'}</button>`
+}
+
+function renderNeedsTab() {
+  const waiting = overview(state.snapshot).waiting.filter(onSite)
+  return renderSites() + (waiting.length ? sectionTitle('停下来等确认', `${waiting.length} 个`) +
+    waiting.map(b => renderBotRow(b, { scope: 'waiting', waitingCard: true, showWaitingContext: true })).join('') : '') +
+    needsTitle(state.snapshot, { host: state.site, undo: state.undoSeen }) +
+    renderNeeds(state.snapshot, { host: state.site, older: state.olderOpen, seenOpen: state.seenOpen, draw: renderNeedCard })
+}
+
+function renderWorkingTab() {
+  const working = overview(state.snapshot).working.filter(onSite)
+  return renderSites() + sectionTitle('工作中', `${working.length} 个`) +
+    (working.map(b => renderBotRow(b, { scope: 'working', showWaitingContext: true })).join('') ||
+      '<div class="dk-hint">现在没有 Bot 在工作。</div>')
+}
+
+function renderBotsTab() {
+  const solo = getOtherBots(state.snapshot).filter(onSite)
+  const soloKeys = new Set(solo.map(botKey))
+  const unknown = solo.filter(membershipPending)
+  const alone = solo.filter(b => !membershipPending(b))
+  const grouped = getAllBots(state.snapshot).filter(b => onSite(b) && !soloKeys.has(botKey(b)))
+  const list = (title, bots, scope, note = `${bots.length} 个`) => bots.length ? sectionTitle(title, note) +
+    renderListWithPinnedDivider(bots, (b) => isBotPinned(state.snapshot, b), (b) => renderBotRow(b, { scope, showGroupName: true })) : ''
+  return renderSites() + (list('独立 Bot', alone, 'solo') + list('群组归属待确认', unknown, 'pending', '群目录还没读到') +
+    list('群组成员', sortBotsForDisplay(grouped, state.snapshot), 'grouped') || '<div class="dk-hint">这里没有 Bot。</div>')
+}
+
 function renderFloatMode() {
+  const docked = state.mode === 'dock-left'
   const effectiveTheme = resolveEffectiveTheme(state.themePref, state.systemTheme)
   const themeIcon = state.themePref === 'system' ? 'autoTheme' : effectiveTheme === 'light' ? 'sun' : 'moon'
   const themeTip = `主题：${themePrefLabel(state.themePref, effectiveTheme)}（点击切换）`
 
-  const waitingBots = getWaitingBots(state.snapshot)
-  const groups = getGroups(state.snapshot)
-  const otherBots = getOtherBots(state.snapshot)
   const summary = getNodeSummary(state.snapshot)
 
   let bodyHtml = ''
@@ -350,45 +650,22 @@ function renderFloatMode() {
     </div>`
   }
 
+  if (state.bridgeStatus !== 'disconnected') {
+    bodyHtml += catalogNotices(state.snapshot).map((text) => `<div class="notice-banner warn catalog-notice" role="status" title="${escapeHtml(text)}">
+      ${ic('warn', 'sm')}<span class="grow">${escapeHtml(text)}</span>
+    </div>`).join('')
+  }
+
+  const stale = state.bridgeStatus === 'disconnected' ? '' : staleNote(state.snapshot)
+  if (stale) bodyHtml += `<div class="dk-stale" role="status">${escapeHtml(stale)}</div>`
+
   bodyHtml += `<div id="openNotice">${noticeHtml()}</div>`
 
   if (!state.snapshot && state.bridgeStatus === 'connecting') {
     bodyHtml += `<div class="empty-hint" style="padding:22px 8px;text-align:center">正在连接 Orca Bot 指挥台…</div>`
   } else if (state.snapshot) {
-    // 1. 等我回应区
-    bodyHtml += `<div class="sectitle between">
-      <span>等我回应</span>
-      <span class="sub">${waitingBots.length} 个</span>
-    </div>`
-    if (waitingBots.length > 0) {
-      bodyHtml += waitingBots.map((b) => renderBotRow(b, { waitingCard: true, showWaitingContext: true })).join('')
-    } else {
-      bodyHtml += `<div class="empty-hint">暂无待回应的 Bot</div>`
-    }
-
-    // 2. 群组管理区（术语严格叫「群组管理」）
-    if (groups.length > 0) {
-      const customCount = groups.filter((g) => g.source === 'custom').length
-      bodyHtml += `<div class="sectitle between">
-        <span>群组管理</span>
-        <span class="sub">${groups.length - customCount} 个群聊${customCount ? ` · ${customCount} 个自定义组` : ''}</span>
-      </div>`
-      if (groups.length > customCount) {
-        bodyHtml += '<div class="group-help">进群聊后，在「群组设置」中添加 Bot，再点刷新。</div>'
-      }
-      bodyHtml += groups.map((g) => renderGroupBlock(g)).join('')
-    }
-
-    // 3. 其他 / 独立 Bot 区
-    bodyHtml += `<div class="sectitle between">
-      <span>其他 Bot</span>
-      <span class="sub">${otherBots.length} 个</span>
-    </div>`
-    if (otherBots.length > 0) {
-      bodyHtml += otherBots.map((b) => renderBotRow(b)).join('')
-    } else {
-      bodyHtml += `<div class="empty-hint">暂无独立 Bot</div>`
-    }
+    bodyHtml += state.tab === 'needs' ? renderNeedsTab() : state.tab === 'working' ? renderWorkingTab()
+      : state.tab === 'bots' ? renderBotsTab() : renderHomeTab(docked)
   }
 
   // Footer status summary
@@ -396,35 +673,47 @@ function renderFloatMode() {
     ? `${summary.onlineCount} 在线 · ${summary.offlineCount} 离线`
     : `${summary.onlineCount} 台在线`
 
-  const waitingFoot = summary.waitingCount > 0
-    ? `<span class="line small warn"><i class="dot"></i>${summary.waitingCount} 个等你</span>`
+  const asking = summary.waitingCount + needsQueue(state.snapshot).open
+  const waitingFoot = asking > 0
+    ? `<span class="line small warn"><i class="dot"></i>${asking} ${summary.waitingCount === asking ? '个' : '件'}等你</span>`
     : summary.workingCount > 0
       ? `<span class="line small ok"><i class="dot"></i>${summary.workingCount} 工作中</span>`
       : `<span class="small mut">${summary.totalBots} 个 Bot</span>`
 
-  return `<aside class="floater">
+  return `<aside class="floater${docked ? ' docked-left' : ''}${docked && state.sideBySide ? ' wing' : ''}${docked && state.drawer ? ' drawer' : ''}">
     <header class="grip between" data-drag-handle="1">
       <div class="line grow" style="min-width:0">
-        ${ic('pull', 'mut')}
+        ${docked ? '' : ic('pull', 'mut')}
         <span class="grip-title trim">Bot 指挥台</span>
       </div>
       <div class="grip-actions">
-        <button type="button" class="pin-btn ${state.pinned ? 'pinned' : ''}" data-action="toggle-pin" title="${state.pinned ? '当前始终置顶，点击取消置顶' : '当前未置顶，点击开启始终置顶'}">
+        ${docked ? '' : `<button type="button" class="pin-btn ${state.pinned ? 'pinned' : ''}" data-action="toggle-pin" aria-label="始终置顶" aria-pressed="${state.pinned}" title="${state.pinned ? '当前始终置顶，点击取消置顶' : '当前未置顶，点击开启始终置顶'}">
           ${ic('pin', 'xs', state.pinned)}
           <span>${state.pinned ? '置顶' : '置顶关'}</span>
-        </button>
+        </button>`}
+        ${docked && state.drawer ? `<button type="button" class="opt drawer-pin ${state.drawerPinned ? 'pinned' : ''}" data-action="toggle-drawer-pin" aria-label="固定抽屉" aria-pressed="${state.drawerPinned}" title="${state.drawerPinned ? '已固定，点击后移开鼠标会自动收起' : '固定抽屉，移开鼠标也不收起'}">
+          ${ic('pin', 'sm', state.drawerPinned)}
+        </button>` : ''}
         <button type="button" class="opt" data-action="cycle-theme" aria-label="切换主题" title="${escapeHtml(themeTip)}">
           ${ic(themeIcon, 'sm')}
         </button>
         <button type="button" class="opt" data-action="refresh" aria-label="刷新" title="刷新 Bot 状态 (⌘R)">
           <span class="spin-icon ${refreshing ? 'spinning' : ''}">${ic('refresh', 'sm')}</span>
         </button>
-        <button type="button" class="opt" data-action="mode-mini" aria-label="收起成迷你头像条" title="收起成迷你头像条">
-          ${ic('minus', 'sm')}
+        ${docked ? `<button type="button" class="opt" data-action="mode-float" aria-label="切回自由小窗" title="切回自由小窗，也可拖动标题脱离">
+          ${ic('detach', 'sm')}
+        </button>` : `<button type="button" class="opt dock-btn" data-action="mode-dock-left" aria-label="融合左侧" title="融合左侧，与 Orca 并排">
+          ${ic('sidebar')}
+        </button>`}
+        <button type="button" class="opt" data-action="mode-mini" ${docked && state.drawer ? 'aria-label="收起到屏幕左缘" title="收起到屏幕左缘（鼠标碰左缘细条即可滑出）"' : 'aria-label="收起为迷你头像条" title="收起为迷你头像条（点击边缘细条可随时展开）"'}>
+          ${ic('collapse', 'sm')}
         </button>
         ${closeWindowButton('opt')}
       </div>
     </header>
+    ${docked ? renderWingTools() : ''}
+    ${state.snapshot ? `<div class="tabs-row">${deskTabs({ ...state.snapshot.counts, all: summary.totalBots, waiting: summary.waitingCount, working: summary.workingCount },
+      needsQueue(state.snapshot).open, state.tab)}</div>` : ''}
     <main class="panes" id="panesScroll">${bodyHtml}</main>
     ${renderNodesPopover(summary)}
     <footer class="panefoot between">
@@ -441,8 +730,21 @@ function renderFloatMode() {
         </button>
       </div>
     </footer>
+    ${docked ? '' : '<div class="bottom-height-edge" data-resize-toggle-height="1" title="双击贴齐屏幕满高 / 恢复原高度" aria-hidden="true"></div>'}
     ${renderSearchOverlay()}
   </aside>`
+}
+
+function collapseToMini() {
+  const desiredHeight = computeMiniWindowHeight(getMiniItems(state.snapshot, displayWorkspaceId(state), 12).length)
+  lastMiniHeight = desiredHeight
+  postNative('setMode', { mode: 'mini', miniHeight: desiredHeight })
+}
+
+function renderPeekPill() {
+  return `<button type="button" class="peek-pill" data-action="return-dock" title="返回指挥台">
+    ${ic('sidebar', 'sm')}<span>返回指挥台</span>
+  </button>`
 }
 
 function renderMiniMode() {
@@ -453,7 +755,7 @@ function renderMiniMode() {
 
   const items = getMiniItems(state.snapshot, displayWorkspaceId(state), 12)
   const desiredHeight = computeMiniWindowHeight(items.length)
-  if (desiredHeight !== lastMiniHeight) {
+  if (state.snapshot && desiredHeight !== lastMiniHeight) {
     lastMiniHeight = desiredHeight
     postNative('miniHeight', { height: desiredHeight })
   }
@@ -462,7 +764,7 @@ function renderMiniMode() {
     const busy = state.busyTargetKey === `${entry.kind}::${entry.id}`
     if (entry.kind === 'group') {
       const g = entry.group
-      const tip = `群聊：${g.name}（${(g.bots || []).length} 位成员）· 点击进群聊`
+      const tip = `${g.hostLabel} · ${g.name}（${(g.bots || []).length} 位成员）· 打开群工作区`
       return `<button type="button" class="tiny-item ${entry.active ? 'active' : ''} ${busy ? 'busy' : ''}" data-open-group="${escapeHtml(g.id)}" ${targetAttributes(g, busy)} title="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">
         ${renderGroupAvatar(deriveGroupMiniTag(g.name))}
       </button>`
@@ -478,7 +780,7 @@ function renderMiniMode() {
   return `<aside class="tinybar">
     <div class="tiny-drag" data-drag-handle="1" title="拖动移动头像条">
       <span class="tiny-pill-handle"></span>
-      <button type="button" class="tiny-action" data-action="mode-float" aria-label="展开独立小窗" title="展开独立小窗">
+      <button type="button" class="tiny-action" data-action="expand" aria-label="展开指挥台" title="${state.lastExpandedMode === 'dock-left' ? '返回左侧指挥台' : '展开自由小窗'}">
         ${ic('expand', 'sm')}
       </button>
     </div>
@@ -493,13 +795,18 @@ function renderMiniMode() {
 }
 
 function render(preserveScroll = true) {
+  closeContextMenu()
   applyTheme()
   const scrollContainer = () => elApp.querySelector('#panesScroll, .tiny-list')
   const prevScroll = preserveScroll ? (scrollContainer()?.scrollTop || 0) : 0
-  elApp.innerHTML = state.mode === 'mini' ? renderMiniMode() : renderFloatMode()
+  const previousPane = document.getElementById('panesScroll')
+  if (previousPane) savedPaneScroll = previousPane.scrollTop
+  elApp.innerHTML = state.peekingNative ? renderPeekPill() : state.mode === 'mini' ? renderMiniMode() : renderFloatMode()
   if (preserveScroll) {
     const nextScroll = scrollContainer()
     if (nextScroll) nextScroll.scrollTop = prevScroll
+  } else if (!state.peekingNative && state.mode !== 'mini') {
+    document.getElementById('panesScroll').scrollTop = savedPaneScroll
   }
   if (state.searchOpen) {
     const input = document.getElementById('quickSearchInput')
@@ -515,14 +822,17 @@ function renderSearchResultsOnly() {
   const container = document.getElementById('searchResults')
   if (!container) return
   container.innerHTML = renderSearchRows()
+  const hint = document.getElementById('searchHint')
+  if (hint) hint.textContent = searchHint()
   const selectedEl = container.querySelector('.search-row.selected')
   if (selectedEl) selectedEl.scrollIntoView({ block: 'nearest' })
 }
 
 function openSearch() {
+  closeContextMenu()
   state.searchOpen = true
   state.searchQuery = ''
-  state.searchIndex = 0
+  state.searchIndex = -1
   state.nodesPopoverOpen = false
   postNative('setSearchOpen', { open: true })
   render(true)
@@ -532,13 +842,13 @@ function closeSearch() {
   if (!state.searchOpen) return
   state.searchOpen = false
   state.searchQuery = ''
-  state.searchIndex = 0
+  state.searchIndex = -1
   postNative('setSearchOpen', { open: false })
   render(true)
 }
 
 function findGroupById(groupId) {
-  return (state.snapshot?.groups || []).find((g) => g.id === groupId) || null
+  return findRoom(state.snapshot, groupId)
 }
 
 function findBotByKey(key) {
@@ -571,6 +881,30 @@ function triggerOpenBot(bot) {
   triggerOpen('openBot', bot, buildOpenBotRequest(bot))
 }
 
+function triggerOpenNeed(key) {
+  const need = findNeed(state.snapshot, key)
+  const target = needTarget(need, getAllBots(state.snapshot), getGroups(state.snapshot))
+  const request = buildOpenNeedRequest(target)
+  triggerOpen(target?.kind === 'group' ? 'openGroup' : 'openBot', target?.group || target?.bot, request)
+  if (request.ok) setNeedSeen(key, true)
+}
+
+function setNeedSeen(key, seen) {
+  const changed = markSeen(state.snapshot, key, seen)
+  if (!changed.length) return
+  state.undoSeen = Array.isArray(key) && seen ? changed : []
+  postNative('needSeen', { payload: Array.isArray(key) ? { keys: changed, seen } : { key, seen } })
+  render(true)
+}
+
+function togglePeek(key) {
+  state.peekKey = state.peekKey === key ? null : key
+  render(true)
+  for (const button of elApp.querySelectorAll('[data-peek]')) {
+    if (button.dataset.peek === key) { button.focus({ preventScroll: true }); break }
+  }
+}
+
 function pickSearchMatch(index) {
   const matches = searchTargets(state.snapshot, state.searchQuery)
   const chosen = matches[index]
@@ -580,9 +914,111 @@ function pickSearchMatch(index) {
 }
 
 // Event delegation
+elApp.addEventListener('contextmenu', (e) => {
+  if (state.mode === 'mini' || state.peekingNative || state.searchOpen) return
+  if (e.target.closest('.grip')) {
+    e.preventDefault()
+    closeContextMenu()
+    postNative('layoutMenu')
+    return
+  }
+  const botEl = e.target.closest('[data-open-bot]')
+  if (botEl) {
+    const bot = findBotByKey(botEl.getAttribute('data-open-bot'))
+    if (!bot) return
+    e.preventDefault()
+    openContextMenu('bot', bot, e.clientX, e.clientY)
+    return
+  }
+  const grpEl = e.target.closest('.grp-wrap[data-group-id]')
+  if (grpEl && !e.target.closest('.memberbox')) {
+    const group = findGroupById(grpEl.getAttribute('data-group-id'))
+    if (!group) return
+    e.preventDefault()
+    openContextMenu('group', group, e.clientX, e.clientY)
+  }
+})
+
+elApp.addEventListener('dblclick', (e) => {
+  if (e.target.closest('[data-resize-toggle-height]')) {
+    e.preventDefault()
+    postNative('toggleFullHeight')
+  }
+})
+
+document.addEventListener('mousedown', (e) => {
+  if (contextMenuState && !e.target.closest('#bccContextMenu')) {
+    closeContextMenu()
+  }
+})
+
+document.addEventListener('wheel', () => {
+  if (contextMenuState) closeContextMenu()
+}, { passive: true })
+
+document.addEventListener('scroll', () => {
+  if (contextMenuState) closeContextMenu()
+}, true)
+
+window.addEventListener('blur', () => {
+  closeContextMenu()
+})
+
 elApp.addEventListener('click', (e) => {
+  if (contextMenuState) closeContextMenu()
+  if (e.isTrusted && state.mode === 'dock-left' && e.target.closest('.grip,.wing-tools')) postNative('recheckWing')
   if (e.target.id === 'searchBackdrop') {
     closeSearch()
+    return
+  }
+
+  const tabBtn = e.target.closest('[data-tab]')
+  if (tabBtn) {
+    state.tab = tabBtn.dataset.tab
+    state.peekKey = null
+    state.undoSeen = []
+    render(false)
+    document.getElementById('panesScroll').scrollTop = 0
+    return
+  }
+  const siteBtn = e.target.closest('[data-site]')
+  if (siteBtn) {
+    state.site = siteBtn.dataset.site
+    state.undoSeen = []
+    render(true)
+    return
+  }
+  if (e.target.closest('[data-toggle-older]')) {
+    state.olderOpen = !state.olderOpen
+    render(true)
+    return
+  }
+  if (e.target.closest('[data-toggle-seen]')) {
+    state.seenOpen = !state.seenOpen
+    render(true)
+    return
+  }
+  if (e.target.closest('[data-seen-all]')) {
+    setNeedSeen(unseenKeys(state.snapshot, state.site), true)
+    return
+  }
+  if (e.target.closest('[data-undo-seen]')) {
+    setNeedSeen(state.undoSeen, false)
+    return
+  }
+  const seenBtn = e.target.closest('[data-seen-need]')
+  if (seenBtn) {
+    setNeedSeen(seenBtn.dataset.seenNeed, !findNeed(state.snapshot, seenBtn.dataset.seenNeed)?.seen)
+    return
+  }
+  const needBtn = e.target.closest('[data-open-need]')
+  if (needBtn) {
+    triggerOpenNeed(needBtn.dataset.openNeed)
+    return
+  }
+  const peekBtn = e.target.closest('[data-peek]')
+  if (peekBtn) {
+    togglePeek(peekBtn.dataset.peek)
     return
   }
 
@@ -604,6 +1040,11 @@ elApp.addEventListener('click', (e) => {
     return
   }
 
+  const blocked = e.target.closest('[data-room-hint]')
+  if (blocked) {
+    showToast(blocked.dataset.roomHint, true)
+    return
+  }
   const openGroupBtn = e.target.closest('[data-open-group]')
   if (openGroupBtn) {
     const group = findGroupById(openGroupBtn.getAttribute('data-open-group'))
@@ -618,6 +1059,11 @@ elApp.addEventListener('click', (e) => {
     return
   }
 
+  if (e.target.closest('.tinybar') && !e.target.closest('button')) {
+    if (dragOrigin && Math.hypot(e.screenX - dragOrigin.x, e.screenY - dragOrigin.y) > 3) return
+    postNative('expand')
+    return
+  }
   const actionBtn = e.target.closest('[data-action]')
   if (actionBtn) {
     const action = actionBtn.getAttribute('data-action')
@@ -628,6 +1074,11 @@ elApp.addEventListener('click', (e) => {
       postNative('setPinned', { pinned: state.pinned })
       render(true)
       showToast(state.pinned ? '已开启始终置顶' : '已取消置顶')
+    } else if (action === 'toggle-drawer-pin') {
+      state.drawerPinned = !state.drawerPinned
+      postNative('setDrawerPinned', { pinned: state.drawerPinned })
+      render(true)
+      showToast(state.drawerPinned ? '抽屉已固定' : '抽屉会自动收起')
     } else if (action === 'cycle-theme') {
       state.themePref = cycleThemePref(state.themePref)
       postNative('setThemePref', { themePref: state.themePref })
@@ -640,15 +1091,21 @@ elApp.addEventListener('click', (e) => {
       render(true)
       postNative('refresh', { force: true })
     } else if (action === 'mode-mini') {
-      state.mode = 'mini'
-      state.nodesPopoverOpen = false
-      lastMiniHeight = 0
-      postNative('setMode', { mode: 'mini' })
-      render(false)
+      collapseToMini()
+    } else if (action === 'expand' || action === 'return-dock') {
+      postNative('expand')
+    } else if (action === 'enable-wing') {
+      if (e.isTrusted && state.mode === 'dock-left' && state.showPermissionGuide) postNative('requestWingPermission')
+    } else if (action === 'restart-wing') {
+      if (e.isTrusted && state.showPermissionGuide && state.permissionAttempted) postNative('restartWing')
+    } else if (action === 'retry-wing') {
+      if (state.mode === 'dock-left') postNative('recheckWing')
+    } else if (state.mode === 'dock-left' && wingCommand(action)) {
+      postNative('orcaCommand', { action: wingCommand(action) })
+    } else if (action === 'mode-dock-left') {
+      postNative('setMode', { mode: 'dock-left' })
     } else if (action === 'mode-float') {
-      state.mode = 'float'
       postNative('setMode', { mode: 'float' })
-      render(false)
     } else if (action === 'open-search') {
       openSearch()
     } else if (action === 'close-search') {
@@ -669,16 +1126,18 @@ elApp.addEventListener('click', (e) => {
 elApp.addEventListener('input', (e) => {
   if (e.target.id === 'quickSearchInput') {
     state.searchQuery = e.target.value || ''
-    state.searchIndex = 0
+    state.searchIndex = initialSearchIndex(searchTargets(state.snapshot, state.searchQuery), state.searchQuery)
     renderSearchResultsOnly()
   }
 })
 
 // Native window drag initiation from title bar or mini strip handle
 elApp.addEventListener('mousedown', (e) => {
+  dragOrigin = null
   if (e.button !== 0) return
   if (e.target.closest('button, input')) return
   if (e.target.closest('[data-drag-handle]')) {
+    dragOrigin = { x: e.screenX, y: e.screenY }
     e.preventDefault()
     postNative('startDrag')
   }
@@ -693,7 +1152,8 @@ document.addEventListener('keydown', (e) => {
   }
   if ((e.metaKey || e.altKey) && e.code === 'KeyK') {
     e.preventDefault()
-    if (state.searchOpen) closeSearch()
+    if (state.peekingNative) postNative('quickSearch')
+    else if (state.searchOpen) closeSearch()
     else openSearch()
     return
   }
@@ -705,6 +1165,11 @@ document.addEventListener('keydown', (e) => {
     return
   }
   if (e.key === 'Escape') {
+    if (contextMenuState) {
+      e.preventDefault()
+      closeContextMenu()
+      return
+    }
     if (state.searchOpen) {
       e.preventDefault()
       closeSearch()
@@ -717,12 +1182,21 @@ document.addEventListener('keydown', (e) => {
       return
     }
   }
+  if (!state.searchOpen && e.key === ' ') {
+    // Space previews the focused row, Enter opens it.
+    const eye = e.target.closest?.('.dk-row')?.querySelector(':scope > .dk-eye')
+    if (eye && e.target !== eye && e.target.matches('[data-open-bot], [data-open-group]')) {
+      e.preventDefault()
+      togglePeek(eye.dataset.peek)
+      return
+    }
+  }
   if (state.searchOpen) {
     const matches = searchTargets(state.snapshot, state.searchQuery)
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       if (matches.length > 0) {
-        state.searchIndex = (state.searchIndex + 1) % matches.length
+        state.searchIndex = moveHit(state.searchIndex, matches.length, 1)
         renderSearchResultsOnly()
       }
       return
@@ -730,14 +1204,15 @@ document.addEventListener('keydown', (e) => {
     if (e.key === 'ArrowUp') {
       e.preventDefault()
       if (matches.length > 0) {
-        state.searchIndex = (state.searchIndex - 1 + matches.length) % matches.length
+        state.searchIndex = moveHit(state.searchIndex, matches.length, -1)
         renderSearchResultsOnly()
       }
       return
     }
     if (e.key === 'Enter' && !e.isComposing) {
       e.preventDefault()
-      pickSearchMatch(state.searchIndex)
+      if (state.searchIndex < 0) document.getElementById('searchHint')?.classList.add('warn')
+      else pickSearchMatch(state.searchIndex)
     }
   }
 })
@@ -747,7 +1222,8 @@ window.__bccReceive = function (msg) {
   if (!msg || typeof msg !== 'object') return
 
   if (msg.type === 'init') {
-    if (msg.mode === 'mini' || msg.mode === 'float') state.mode = msg.mode
+    Object.assign(state, windowState(state, msg), wingState(msg))
+    if (msg.miniHeight !== undefined) lastMiniHeight = msg.miniHeight
     if (typeof msg.pinned === 'boolean') state.pinned = msg.pinned
     if (['system', 'dark', 'light'].includes(msg.themePref)) state.themePref = msg.themePref
     if (msg.systemTheme === 'dark' || msg.systemTheme === 'light') state.systemTheme = msg.systemTheme
@@ -762,20 +1238,39 @@ window.__bccReceive = function (msg) {
     return
   }
 
+  if (msg.type === 'wingLayout') {
+    const layout = wingState(msg)
+    const changed = Object.keys(layout).some(key => layout[key] !== state[key])
+    Object.assign(state, layout)
+    if (changed && state.mode === 'dock-left') render(true)
+    return
+  }
+
   if (msg.type === 'setConfig') {
-    const sameMode = msg.mode === state.mode
-    if (msg.mode === 'mini' || msg.mode === 'float') {
+    const next = windowState(state, msg)
+    const sameMode = next.mode === state.mode && next.peekingNative === state.peekingNative
+    if (msg.mode || msg.peekingNative !== undefined) {
       // Native mode changes dismiss a temporary mini-search panel as well.
       state.searchOpen = false
       state.searchQuery = ''
-      state.searchIndex = 0
+      state.searchIndex = -1
       state.nodesPopoverOpen = false
-      state.mode = msg.mode
-      lastMiniHeight = 0
+      Object.assign(state, next, wingState(msg))
+      if (msg.miniHeight !== undefined) lastMiniHeight = msg.miniHeight
     }
     if (typeof msg.pinned === 'boolean') state.pinned = msg.pinned
     if (['system', 'dark', 'light'].includes(msg.themePref)) state.themePref = msg.themePref
     render(sameMode)
+    return
+  }
+
+  if (msg.type === 'collapse') {
+    collapseToMini()
+    return
+  }
+
+  if (msg.type === 'toast') {
+    showToast(msg.message)
     return
   }
 
@@ -823,6 +1318,18 @@ window.__bccReceive = function (msg) {
     syncNotice()
     if (msg.ok && msg.message) showToast(msg.message)
     if (!msg.ok) showToast(state.inlineNotice.message, true)
+    return
+  }
+
+  if (msg.type === 'pinnedResult') {
+    if (msg.ok && msg.snapshot) {
+      if (acceptAvatarAssets(state, msg.snapshot)) {
+        state.snapshot = msg.snapshot
+        render(true)
+      }
+    } else if (!msg.ok) {
+      showToast(msg.message || '更新置顶失败，请稍后重试。', true)
+    }
   }
 }
 
