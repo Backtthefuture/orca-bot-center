@@ -131,12 +131,18 @@ export interface CustomGroupConfig {
 export interface PinnedTargetsConfig {
   groups: string[]
   bots: string[]
+  /** Short names the owner typed for the wall, by Bot key. Absent when there are none. */
+  names?: Record<string, string>
 }
 
 export interface UpdatePinnedTargetInput {
   kind: 'group' | 'bot'
   key: string
-  action: 'pin' | 'unpin' | 'moveTop'
+  /** 'pin' adds a Bot last, so no other Bot moves. 'place' puts it before another one, or last. */
+  action: 'pin' | 'unpin' | 'moveTop' | 'place' | 'rename'
+  before?: string | null
+  /** With 'rename'. Empty restores the automatic short name. */
+  name?: string
 }
 
 export interface UpdatePinnedTargetOutput {

@@ -599,10 +599,27 @@ export function normalizePinnedTargets(raw: unknown): PinnedTargetsConfig {
     return { groups: [], bots: [] }
   }
   const obj = raw as Record<string, unknown>
+  const names = normalizeWallNames(obj.names)
   return {
     groups: normalizeStringList(obj.groups),
-    bots: normalizeStringList(obj.bots)
+    bots: normalizeStringList(obj.bots),
+    ...(Object.keys(names).length ? { names } : {})
   }
+}
+
+export const WALL_NAME_MAX = 12
+
+function cleanWallName(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  return Array.from(raw.replace(/[\s\p{Cc}\p{Cf}]+/gu, ' ').trim()).slice(0, WALL_NAME_MAX).join('').trim()
+}
+
+function normalizeWallNames(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  return Object.fromEntries(Object.entries(raw).flatMap(([key, value]) => {
+    const name = cleanWallName(value)
+    return key.trim() && name ? [[key, name]] : []
+  }))
 }
 
 export function applyPinnedTargetAction(
@@ -612,22 +629,31 @@ export function applyPinnedTargetAction(
   const normalized = normalizePinnedTargets(current)
   const key = typeof input?.key === 'string' ? input.key.trim() : ''
   if (!key || (input?.kind !== 'group' && input?.kind !== 'bot')) return normalized
+  if (input.action === 'rename') {
+    if (input.kind !== 'bot') return normalized
+    const { [key]: _old, ...rest } = normalized.names ?? {}
+    const name = cleanWallName(input.name)
+    return normalizePinnedTargets({ ...normalized, names: name ? { ...rest, [key]: name } : rest })
+  }
 
   const list = input.kind === 'group' ? [...normalized.groups] : [...normalized.bots]
   let updated = list
   if (input.action === 'pin') {
     if (!list.includes(key)) {
-      updated = [key, ...list]
+      // Bots keep their place on the wall, so a new one goes last.
+      updated = input.kind === 'bot' ? [...list, key] : [key, ...list]
     }
   } else if (input.action === 'unpin') {
     updated = list.filter((item) => item !== key)
   } else if (input.action === 'moveTop') {
     updated = [key, ...list.filter((item) => item !== key)]
+  } else if (input.action === 'place' && input.before !== key) {
+    updated = list.filter((item) => item !== key)
+    const at = input.before ? updated.indexOf(input.before) : -1
+    updated.splice(at < 0 ? updated.length : at, 0, key)
   }
 
-  return input.kind === 'group'
-    ? { groups: updated, bots: normalized.bots }
-    : { groups: normalized.groups, bots: updated }
+  return input.kind === 'group' ? { ...normalized, groups: updated } : { ...normalized, bots: updated }
 }
 
 export function botPinKey(bot: { host?: string; id?: string; name?: string }): string {
@@ -1061,10 +1087,7 @@ export function buildBotsSnapshot(params: {
     groups,
     soloBots,
     customGroups: customGroups.map((g) => ({ ...g, botIds: [...g.botIds] })),
-    pinnedTargets: {
-      groups: [...pinnedTargets.groups],
-      bots: [...pinnedTargets.bots]
-    },
+    pinnedTargets: normalizePinnedTargets(pinnedTargets),
     avatarAssets: usedAvatarAssets,
     hosts,
     unreachableHosts: Array.from(unreachableSet),

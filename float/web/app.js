@@ -1,6 +1,7 @@
 // WKWebView UI controller for Bot 指挥台 v1.3 常驻小窗.
 import {
   acceptAvatarAssets,
+  activityLine,
   beginOpen,
   botKey,
   botStatusLabel,
@@ -42,13 +43,16 @@ import {
   wingState,
   windowState
 } from './core.mjs'
-import { deskTabs, findNeed, markSeen, moveHit, needsOf, needsQueue, needsTitle, needTarget, peekButton, renderNeed, renderNeeds,
+import { ageText, deskTabs, findNeed, markSeen, moveHit, needsOf, needsQueue, needsTitle, needTarget, peekButton, renderNeed, renderNeeds,
   renderPeek, sectionTitle, siteChips, staleNote, unseenKeys } from './desk.mjs'
+import { botTone, describeBot, describeGroup, keyCode, keyIndex, keyLabel, mostUrgent, placeKey, readoutHtml, WALL_NAME_MAX,
+  wallView } from './wall.mjs'
 
 const ICONS = {
   pull: 'M7 7h.2m4.8 0h.2M7 12h.2m4.8 0h.2M7 17h.2m4.8 0h.2',
   pin: 'M14 3l7 7M13 4 6 9l-2-1-1 2 10 10 2-1-1-3 6-7M8.5 15.5 3 21',
   arrowUp: 'M12 19V5M5 12l7-7 7 7',
+  pencil: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4',
   copy: 'M9 9h10v10H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
   external: 'M14 5h5v5M10 14 19 5M19 14v5H5V5h5',
   collapse: 'M4 4h4v16H4zM20 12h-8m4-4-4 4 4 4',
@@ -190,15 +194,16 @@ function copyBotMention(bot) {
   showToast(`已复制 @${bot.name}`)
 }
 
-function requestPinnedUpdate(kind, key, action, label) {
+function requestPinnedUpdate(kind, key, action, label, extra = {}) {
   if (!key) return
   pinRequestSeq += 1
   postNative('updatePinned', {
-    payload: { kind, key, action },
+    payload: { kind, key, action, ...extra },
     pinRequestSeq
   })
-  if (action === 'pin') showToast(`已置顶「${label}」`)
-  else if (action === 'unpin') showToast(`已取消置顶「${label}」`)
+  const wall = kind === 'bot'
+  if (action === 'pin') showToast(wall ? `「${label}」已放上常用墙` : `已置顶「${label}」`)
+  else if (action === 'unpin') showToast(wall ? `「${label}」已移出常用墙` : `已取消置顶「${label}」`)
   else if (action === 'moveTop') showToast(`已将「${label}」移到置顶最前`)
 }
 
@@ -222,7 +227,7 @@ function buildGroupContextItems(group) {
   if (canOpenRoom(group)) {
     items.push({ id: 'openGroup', label: '打开群工作区', icon: 'external' })
   }
-  items.push({ id: 'toggleCollapse', label: collapsed ? '展开成员' : '收起成员', icon: collapsed ? 'down' : 'right' })
+  items.push({ id: 'toggleCollapse', label: state.tab === 'home' ? '查看成员' : collapsed ? '展开成员' : '收起成员', icon: collapsed ? 'down' : 'right' })
   return items
 }
 
@@ -233,14 +238,15 @@ function buildBotContextItems(bot) {
   const items = [
     {
       id: pinned ? 'unpin' : 'pin',
-      label: pinned ? '取消置顶' : '置顶 Bot',
+      label: pinned ? '移出常用墙' : '放上常用墙',
       icon: 'pin',
       primary: true
     }
   ]
   if (pinned && pinnedList.length >= 2 && pinIdx > 0) {
-    items.push({ id: 'moveTop', label: '移到置顶最前', icon: 'arrowUp' })
+    items.push({ id: 'moveTop', label: '移到最前', icon: 'arrowUp' })
   }
+  if (pinned) items.push({ id: 'rename', label: '改短名字', icon: 'pencil' })
   items.push({ sep: true })
   items.push({ id: 'openBot', label: '打开主会话', icon: 'external' })
   items.push({ id: 'copyMention', label: '复制 @Bot名', icon: 'copy' })
@@ -287,9 +293,12 @@ function openContextMenu(kind, target, clientX, clientY) {
       } else if (action === 'openGroup') {
         triggerOpenGroup(t)
       } else if (action === 'toggleCollapse') {
-        state.collapsedGroups[t.id] = !isGroupCollapsed(state, t.id)
-        saveCollapsedGroups(state.collapsedGroups)
-        render(true)
+        if (state.tab === 'home') showMembers(t.id)
+        else {
+          state.collapsedGroups[t.id] = !isGroupCollapsed(state, t.id)
+          saveCollapsedGroups(state.collapsedGroups)
+          render(true)
+        }
       }
     } else if (k === 'bot') {
       const bKey = botKey(t)
@@ -297,6 +306,10 @@ function openContextMenu(kind, target, clientX, clientY) {
         requestPinnedUpdate('bot', bKey, action, t.name)
       } else if (action === 'openBot') {
         triggerOpenBot(t)
+      } else if (action === 'rename') {
+        state.tab = 'home'
+        setWallMode('tidy')
+        editWallName(bKey)
       } else if (action === 'copyMention') {
         copyBotMention(t)
       }
@@ -368,11 +381,7 @@ function renderBotRow(bot, options = {}) {
   const remoteBadge = bot.isRemote
     ? `<span class="remote-tag" title="${escapeHtml(bot.hostLabel || bot.host)}">${escapeHtml(bot.hostShort || bot.hostLabel || bot.host)}</span>`
     : ''
-  const subText = options.showWaitingContext && bot.activeSessionTitle
-    ? escapeHtml(bot.activeSessionTitle)
-    : options.showWaitingContext && !bot.isRemote
-      ? '等待你的回应'
-      : ''
+  const subText = options.showWaitingContext ? escapeHtml(activityLine(bot)) : ''
 
   return `<div class="dk-row"><button type="button" class="item ${cardCls} ${pinned ? 'pinned-item' : ''} ${active ? 'active' : ''} ${busy ? 'busy' : ''}" data-open-bot="${escapeHtml(key)}" ${targetAttributes(bot, busy)} title="${escapeHtml(bot.name)}${pinned ? ' · 已置顶' : ''}${bot.isRemote ? ` · 远端 ${escapeHtml(bot.hostLabel || bot.host)}` : ' · 本机'} · ${escapeHtml(label)}">
     ${renderBotAvatar(bot, false)}
@@ -573,31 +582,217 @@ function renderSites() {
 
 const onSite = (item) => state.site === 'all' || (item.host || 'local') === state.site
 
-function renderHomeTab(docked) {
-  const { waiting, working, groups, pinned, queue } = overview(state.snapshot)
-  const total = queue.recent.length + queue.older.length
-  let html = ''
-  if (waiting.length || total) {
-    html += sectionTitle('等我', waiting.length ? `${waiting.length} 个 Bot 停下来等确认` : '')
-    html += waiting.map(b => renderBotRow(b, { scope: 'waiting', waitingCard: true, showWaitingContext: true })).join('')
-    html += renderNeeds(state.snapshot, { limit: 3, draw: renderNeedCard })
+// ---- The wall -------------------------------------------------------------
+
+function renderTile(slot, index, view) {
+  const { key, bot } = slot
+  const tidy = state.wallMode === 'tidy'
+  const needs = view.asked.bots.get(key) || []
+  const tone = botTone(bot, needs)
+  const name = view.names.get(key) || state.snapshot.pinnedTargets?.names?.[key] || '离线'
+  const busy = state.busyTargetKey === `bot::${key}`
+  const active = Boolean(bot) && isBotActive(bot, displayWorkspaceId(state))
+  const count = needs.length + (bot?.status === 'waiting' ? 1 : 0)
+  const code = state.wallMode === 'keys' ? keyCode(index, view.columns) : ''
+  const pip = bot?.isRemote ? String(bot.hostShort || bot.hostLabel || bot.host).replace(/^[^\p{L}\p{N}]+/u, '').slice(0, 1).toUpperCase() : ''
+  const face = `<span class="wl-av">${tone === 'working' ? '<span class="wl-ring"><i></i></span>' : ''}${
+    bot ? renderBotAvatar(bot) : '<span class="face"><span class="av-wrap">?</span></span>'}${
+    count ? `<i class="wl-n">${count > 9 ? '9+' : count}</i>` : tone === 'unread' ? '<i class="wl-u"></i>' : ''}${
+    pip ? `<i class="wl-h">${escapeHtml(pip)}</i>` : ''}${code ? `<kbd>${keyLabel(code)}</kbd>` : ''}${
+    tidy ? `<button type="button" class="wl-rm" data-wall-remove="${escapeHtml(key)}" aria-label="把${escapeHtml(bot?.name || name)}移出常用墙">−</button>` : ''}</span>
+    <span class="wl-nm">${escapeHtml(name)}</span>`
+  const cls = `wl-tile ${tone}${active ? ' active' : ''}${busy ? ' busy' : ''}${state.wallEdit?.key === key ? ' editing' : ''}`
+  const point = `data-point="bot::${escapeHtml(key)}"`
+  if (tidy) return `<div class="${cls}" ${point} data-wall-key="${escapeHtml(key)}" tabindex="0" role="button" aria-label="${escapeHtml(bot?.name || name)}，按住拖动换位，点一下改短名字">${face}</div>`
+  if (!bot) return `<div class="${cls}" ${point}>${face}</div>`
+  return `<button type="button" class="${cls}" ${point} data-open-bot="${escapeHtml(key)}" ${targetAttributes(bot, busy)} aria-label="${escapeHtml(`${bot.name}，${describeBot(bot, needs, { current: active }).state}`)}">${face}</button>`
+}
+
+function renderGroupTile(group, asked) {
+  const needs = asked.groups.get(group.id) || []
+  const busy = state.busyTargetKey === `group::${group.id}`
+  const active = isGroupActive(group, displayWorkspaceId(state))
+  const custom = group.source === 'custom'
+  const members = group.bots || []
+  const about = describeGroup(group, needs)
+  // Only the room itself, never one of its members.
+  const target = canOpenRoom(group) ? `data-open-group="${escapeHtml(group.id)}"` : custom ? `data-show-members="${escapeHtml(group.id)}"`
+    : `data-room-hint="${escapeHtml(roomHint(group))}"`
+  return `<button type="button" class="wl-g ${about.tone}${active ? ' active' : ''}${busy ? ' busy' : ''}${canOpenRoom(group) || custom ? '' : ' off'}" data-group-id="${escapeHtml(group.id)}" data-point="group::${escapeHtml(group.id)}" ${target} ${targetAttributes(group, busy)} aria-label="${escapeHtml(`${custom ? '分组' : '群聊'}「${group.name}」，${about.state}`)}">
+    <span class="wl-stk">${members.length ? members.slice(0, 2).map(b => renderBotAvatar(b)).join('') : renderGroupAvatar()}${needs.length ? `<i class="wl-n">${needs.length}</i>` : ''}</span>
+    <span class="wl-gn">${escapeHtml(group.name)}</span>
+  </button>`
+}
+
+function renderRecentRow(bot, view) {
+  const key = botKey(bot)
+  const needs = view.asked.bots.get(key) || []
+  const busy = state.busyTargetKey === `bot::${key}`
+  const about = describeBot(bot, needs, { current: isBotActive(bot, displayWorkspaceId(state)) })
+  const body = `${renderBotAvatar(bot)}<span class="wl-t trim">${escapeHtml(bot.name)}</span>${
+    bot.isRemote ? `<i class="dk-host">${escapeHtml(bot.hostShort || bot.hostLabel || bot.host)}</i>` : ''}`
+  if (state.wallMode === 'tidy') {
+    return `<div class="wl-row ${about.tone}" data-point="bot::${escapeHtml(key)}">${body}<button type="button" class="wl-add" data-wall-add="${escapeHtml(key)}" aria-label="把${escapeHtml(bot.name)}放上常用墙">＋</button></div>`
   }
-  if (working.length) {
-    html += sectionTitle('工作中', `${working.length} 个`)
-    html += working.map(b => renderBotRow(b, { scope: 'working', showWaitingContext: true })).join('')
+  return `<button type="button" class="wl-row ${about.tone}${isBotActive(bot, displayWorkspaceId(state)) ? ' active' : ''}${busy ? ' busy' : ''}" data-point="bot::${escapeHtml(key)}" data-open-bot="${escapeHtml(key)}" ${targetAttributes(bot, busy)}>${body}<span class="wl-ago" data-status-label="${escapeHtml(about.state)}">${escapeHtml(busy ? '切入中…' : about.state)}</span></button>`
+}
+
+function renderReadout() {
+  if (state.wallEdit) {
+    const bot = findBotByKey(state.wallEdit.key)
+    return `<form class="wl-ro edit" id="wallEditor"><b>${escapeHtml(bot?.name || '离线的 Bot')}</b><button type="submit">保存</button>
+      <input id="wallName" type="text" autocomplete="off" spellcheck="false" maxlength="${WALL_NAME_MAX}" value="${escapeHtml(state.wallEdit.draft)}" placeholder="短名字，留空就自动取" aria-label="墙上的短名字" /></form>`
   }
-  if (groups.length) {
-    const customCount = groups.filter((g) => g.source === 'custom').length
-    html += sectionTitle('群组', `${groups.length - customCount} 个群聊${customCount ? ` · ${customCount} 个自定义组` : ''}`)
-    html += renderListWithPinnedDivider(groups, (g) => isGroupPinned(state.snapshot, g), (g) => renderGroupBlock(g))
+  const view = wallView(state.snapshot)
+  const [kind, id] = state.wallPoint ? [state.wallPoint.slice(0, state.wallPoint.indexOf('::')), state.wallPoint.slice(state.wallPoint.indexOf('::') + 2)] : []
+  if (kind === 'bot') {
+    const bot = findBotByKey(id)
+    if (bot || view.slots.some(s => s.key === id)) {
+      return readoutHtml(describeBot(bot, view.asked.bots.get(id), { current: Boolean(bot) && isBotActive(bot, displayWorkspaceId(state)) }))
+    }
   }
-  if (pinned.length) {
-    html += sectionTitle('常用 Bot', '右键可置顶')
-    html += pinned.map(b => renderBotRow(b, { scope: 'pinned' })).join('')
+  const group = kind === 'group' && view.groups.find(g => g.id === id)
+  if (group) return readoutHtml(describeGroup(group, view.asked.groups.get(id)))
+  const next = mostUrgent(state.snapshot)
+  if (next?.bot) return readoutHtml(describeBot(next.bot), { openBot: botKey(next.bot) })
+  if (next?.need) {
+    const { need } = next
+    return readoutHtml({ tone: 'waiting', title: need.roomName ? `${need.botName} · ${need.roomName}` : need.botName,
+      state: `等你 ${ageText(need.askedAt)}`, line: need.question || need.title }, { openNeed: need.key })
+  }
+  const working = getNodeSummary(state.snapshot).workingCount
+  return readoutHtml({ tone: 'calm', title: '现在没有事等你', state: '', line: working ? `${working} 个 Bot 正在工作` : '指到谁，这里就显示谁' })
+}
+
+function syncReadout() {
+  const slot = document.getElementById('wallReadout')
+  if (slot && !state.wallEdit && state.snapshot) slot.innerHTML = renderReadout()
+}
+
+function pointAt(target) {
+  const point = target?.closest?.('[data-point]')?.dataset.point || null
+  if (point === state.wallPoint) return
+  state.wallPoint = point
+  markPointed()
+  syncReadout()
+}
+
+// CSS :hover is silent in a window without the keyboard.
+function markPointed() {
+  for (const el of elApp.querySelectorAll('[data-point]')) el.classList.toggle('pointed', el.dataset.point === state.wallPoint)
+}
+
+function setWallMode(mode) {
+  const keys = mode === 'keys'
+  if (keys !== (state.wallMode === 'keys')) postNative('setKeysOpen', { open: keys })
+  state.wallMode = mode
+  state.wallEdit = null
+  state.wallDrag = null
+  render(true)
+}
+
+function openWallKeys() {
+  closeContextMenu()
+  if (state.searchOpen) closeSearch()
+  state.tab = 'home'
+  state.nodesPopoverOpen = false
+  setWallMode('keys')
+  document.getElementById('panesScroll')?.scrollTo(0, 0)
+}
+
+function editWallName(key) {
+  state.wallEdit = { key, draft: state.snapshot?.pinnedTargets?.names?.[key] || '' }
+  render(true)
+}
+
+function saveWallName() {
+  const { key } = state.wallEdit
+  const name = document.getElementById('wallName').value.trim()
+  const pins = state.snapshot.pinnedTargets
+  const { [key]: _old, ...rest } = pins.names || {}
+  state.snapshot.pinnedTargets = { ...pins, names: name ? { ...rest, [key]: name } : rest }
+  state.wallEdit = null
+  requestPinnedUpdate('bot', key, 'rename', '', { name })
+  render(true)
+}
+
+// Shown at once. The worker's snapshot confirms it, a failure reads it again.
+function changeWall(action, key, before = null) {
+  const pins = state.snapshot.pinnedTargets || { groups: [], bots: [] }
+  const current = getPinnedTargets(state.snapshot).bots
+  const bots = action === 'unpin' ? current.filter(k => k !== key) : placeKey(current, key, before)
+  if (bots.join('\n') === current.join('\n')) return render(true)
+  state.snapshot.pinnedTargets = { ...pins, bots }
+  if (state.wallEdit?.key === key) state.wallEdit = null
+  requestPinnedUpdate('bot', key, action, findBotByKey(key)?.name || '离线的 Bot', action === 'place' ? { before } : {})
+  render(true)
+}
+
+function showMembers(groupId) {
+  state.collapsedGroups[groupId] = false
+  saveCollapsedGroups(state.collapsedGroups)
+  state.tab = 'bots'
+  render(true)
+  const row = Array.from(elApp.querySelectorAll('.grp-wrap')).find(el => el.dataset.groupId === groupId)
+  row?.scrollIntoView({ block: 'start' })
+}
+
+// Never pull the page away from under a drag or a half-typed Chinese word.
+let heldRender = false
+function renderUpdate() {
+  heldRender = Boolean(state.wallDrag || (state.wallEdit && document.activeElement?.id === 'wallName'))
+  if (!heldRender) render(true)
+}
+
+function renderHomeTab() {
+  const view = wallView(state.snapshot)
+  const { slots, groups, recent } = view
+  const mode = state.wallMode
+  const button = (id, label, tip) => `<button type="button" class="dk-act" data-wall-mode="${id}" title="${tip}">${label}</button>`
+  const tools = mode ? button('', mode === 'tidy' ? '完成' : '退出', '回到平常的样子')
+    : (slots.length ? button('keys', '按键', '用键盘左手区直接进（⌥⇧J）') : '') + button('tidy', '整理', '换位、改短名字、移出和添加')
+  let html = `<section class="wall c${view.columns}${mode ? ' ' + mode : ''}" id="wall" data-count="${slots.length}">
+    <div class="dk-title"><span>常用</span><span class="wl-tools">${mode === 'tidy' ? '拖动换位' : mode === 'keys' ? '按键盘直接进' : ''}${tools}</span></div>
+    ${slots.length ? `<div class="wl-grid">${slots.map((slot, i) => renderTile(slot, i, view)).join('')}</div>`
+      : `<div class="dk-hint">把常用的 Bot 放上来，一眼看全。${mode === 'tidy' ? '点下面的 ＋ 就行。' : '点「整理」开始。'}</div>`}
+    <div class="wl-slot" id="wallReadout">${renderReadout()}</div>
+    ${groups.length ? `<div class="dk-title"><span>群聊</span><span>${groups.length} 个</span></div>
+      <div class="wl-gs">${groups.map(g => renderGroupTile(g, view.asked)).join('')}</div>` : ''}
+  </section>`
+  if (recent.length) {
+    const rows = mode === 'tidy' ? recent : recent.slice(0, 30)
+    html += sectionTitle('最近用过', mode === 'tidy' ? '点 ＋ 放上墙' : '') +
+      `<div id="wallRecent" data-keep="${Math.min(rows.length, Math.max(3, view.urgentCount))}">${rows.map(b => renderRecentRow(b, view)).join('')}</div>`
   }
   const count = getAllBots(state.snapshot).length
   return html + `<button type="button" class="dk-more" data-tab="bots">${count ? `浏览全部 ${count} 个 Bot` : '还没有读到 Bot'}</button>`
 }
+
+// Portraits shrink before anything has to scroll, and the recent list only
+// takes the room that is left. Columns never change here, so places stay put.
+function fitWall() {
+  const pane = document.getElementById('panesScroll')
+  const wall = document.getElementById('wall')
+  if (!pane || !wall) return
+  const count = Number(wall.dataset.count)
+  const sizes = ['l', 'm', 's', 's tight']
+  const top = wall.offsetTop
+  for (let i = count > 30 ? 3 : count > 16 ? 1 : 0; i < sizes.length; i++) {
+    wall.classList.remove('l', 'm', 's', 'tight')
+    wall.classList.add(...sizes[i].split(' '))
+    if (top + wall.offsetHeight <= pane.clientHeight - 60) break
+  }
+  const list = document.getElementById('wallRecent')
+  if (!list || state.wallMode === 'tidy') return
+  const rows = Array.from(list.children)
+  for (const row of rows) row.hidden = false
+  let shown = rows.length
+  const over = pane.scrollHeight - pane.clientHeight
+  if (over > 0 && rows.length) shown -= Math.ceil(over / rows[0].offsetHeight)
+  rows.forEach((row, i) => { row.hidden = i >= Math.max(shown, Number(list.dataset.keep)) })
+}
+
+window.addEventListener('resize', fitWall)
 
 function renderNeedsTab() {
   const waiting = overview(state.snapshot).waiting.filter(onSite)
@@ -615,6 +810,7 @@ function renderWorkingTab() {
 }
 
 function renderBotsTab() {
+  const groups = getGroups(state.snapshot).filter(onSite)
   const solo = getOtherBots(state.snapshot).filter(onSite)
   const soloKeys = new Set(solo.map(botKey))
   const unknown = solo.filter(membershipPending)
@@ -622,7 +818,10 @@ function renderBotsTab() {
   const grouped = getAllBots(state.snapshot).filter(b => onSite(b) && !soloKeys.has(botKey(b)))
   const list = (title, bots, scope, note = `${bots.length} 个`) => bots.length ? sectionTitle(title, note) +
     renderListWithPinnedDivider(bots, (b) => isBotPinned(state.snapshot, b), (b) => renderBotRow(b, { scope, showGroupName: true })) : ''
-  return renderSites() + (list('独立 Bot', alone, 'solo') + list('群组归属待确认', unknown, 'pending', '群目录还没读到') +
+  const customCount = groups.filter((g) => g.source === 'custom').length
+  const rooms = groups.length ? sectionTitle('群组', `${groups.length - customCount} 个群聊${customCount ? ` · ${customCount} 个自定义组` : ''}`) +
+    renderListWithPinnedDivider(groups, (g) => isGroupPinned(state.snapshot, g), (g) => renderGroupBlock(g)) : ''
+  return renderSites() + (rooms + list('独立 Bot', alone, 'solo') + list('群组归属待确认', unknown, 'pending', '群目录还没读到') +
     list('群组成员', sortBotsForDisplay(grouped, state.snapshot), 'grouped') || '<div class="dk-hint">这里没有 Bot。</div>')
 }
 
@@ -665,7 +864,7 @@ function renderFloatMode() {
     bodyHtml += `<div class="empty-hint" style="padding:22px 8px;text-align:center">正在连接 Orca Bot 指挥台…</div>`
   } else if (state.snapshot) {
     bodyHtml += state.tab === 'needs' ? renderNeedsTab() : state.tab === 'working' ? renderWorkingTab()
-      : state.tab === 'bots' ? renderBotsTab() : renderHomeTab(docked)
+      : state.tab === 'bots' ? renderBotsTab() : renderHomeTab()
   }
 
   // Footer status summary
@@ -808,6 +1007,10 @@ function render(preserveScroll = true) {
   } else if (!state.peekingNative && state.mode !== 'mini') {
     document.getElementById('panesScroll').scrollTop = savedPaneScroll
   }
+  heldRender = false
+  if (state.wallPoint) markPointed()
+  fitWall()
+  if (state.wallEdit && !state.searchOpen) document.getElementById('wallName')?.focus({ preventScroll: true })
   if (state.searchOpen) {
     const input = document.getElementById('quickSearchInput')
     if (input) {
@@ -930,7 +1133,14 @@ elApp.addEventListener('contextmenu', (e) => {
     openContextMenu('bot', bot, e.clientX, e.clientY)
     return
   }
-  const grpEl = e.target.closest('.grp-wrap[data-group-id]')
+  const wallEl = e.target.closest('[data-wall-key]')
+  if (wallEl) {
+    const bot = findBotByKey(wallEl.dataset.wallKey)
+    e.preventDefault()
+    if (bot) openContextMenu('bot', bot, e.clientX, e.clientY)
+    return
+  }
+  const grpEl = e.target.closest('[data-group-id]')
   if (grpEl && !e.target.closest('.memberbox')) {
     const group = findGroupById(grpEl.getAttribute('data-group-id'))
     if (!group) return
@@ -976,9 +1186,32 @@ elApp.addEventListener('click', (e) => {
   if (tabBtn) {
     state.tab = tabBtn.dataset.tab
     state.peekKey = null
+    if (state.wallMode) setWallMode(null)
     state.undoSeen = []
     render(false)
     document.getElementById('panesScroll').scrollTop = 0
+    return
+  }
+  const modeBtn = e.target.closest('[data-wall-mode]')
+  if (modeBtn) {
+    if (modeBtn.dataset.wallMode === 'keys') openWallKeys()
+    else setWallMode(modeBtn.dataset.wallMode || null)
+    return
+  }
+  const wallBtn = e.target.closest('[data-wall-remove], [data-wall-add]')
+  if (wallBtn) {
+    if (wallBtn.dataset.wallAdd) changeWall('pin', wallBtn.dataset.wallAdd)
+    else changeWall('unpin', wallBtn.dataset.wallRemove)
+    return
+  }
+  const wallTile = e.target.closest('[data-wall-key]')
+  if (wallTile) {
+    if (!justDragged) editWallName(wallTile.dataset.wallKey)
+    return
+  }
+  const membersBtn = e.target.closest('[data-show-members]')
+  if (membersBtn) {
+    showMembers(membersBtn.dataset.showMembers)
     return
   }
   const siteBtn = e.target.closest('[data-site]')
@@ -1131,6 +1364,67 @@ elApp.addEventListener('input', (e) => {
   }
 })
 
+elApp.addEventListener('submit', (e) => {
+  if (e.target.id !== 'wallEditor') return
+  e.preventDefault()
+  saveWallName()
+})
+
+elApp.addEventListener('mouseover', (e) => pointAt(e.target))
+elApp.addEventListener('focusin', (e) => { if (e.target.matches('[data-point]:focus-visible')) pointAt(e.target) })
+document.documentElement.addEventListener('mouseleave', () => pointAt(null))
+
+// Reordering follows the pointer itself: the system drag would leave the panel.
+let justDragged = false
+elApp.addEventListener('pointerdown', (e) => {
+  justDragged = false
+  const tile = e.button === 0 && !e.target.closest('.wl-rm') && e.target.closest('[data-wall-key]')
+  if (!tile || state.wallEdit) return
+  state.wallDrag = { key: tile.dataset.wallKey, x: e.clientX, y: e.clientY, tile, id: e.pointerId, moved: false, before: undefined }
+})
+
+document.addEventListener('pointermove', (e) => {
+  const drag = state.wallDrag
+  if (!drag || e.pointerId !== drag.id) return
+  if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 5) return
+  if (!drag.moved) {
+    drag.moved = true
+    drag.tile.classList.add('dragging')
+  }
+  drag.tile.style.transform = `translate(${e.clientX - drag.x}px, ${e.clientY - drag.y}px)`
+  const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-wall-key]')
+  for (const el of elApp.querySelectorAll('.drop-before, .drop-after')) el.classList.remove('drop-before', 'drop-after')
+  drag.before = undefined
+  if (!over || over === drag.tile) return
+  const box = over.getBoundingClientRect()
+  const after = e.clientX > box.left + box.width / 2
+  over.classList.add(after ? 'drop-after' : 'drop-before')
+  drag.before = after ? over.nextElementSibling?.dataset.wallKey ?? null : over.dataset.wallKey
+})
+
+function endDrag(commit) {
+  const drag = state.wallDrag
+  if (!drag) return
+  state.wallDrag = null
+  justDragged = drag.moved
+  if (commit && drag.moved && drag.before !== undefined) changeWall('place', drag.key, drag.before)
+  else if (drag.moved) render(true)
+  // Let the click that follows find its tile first.
+  else if (heldRender) setTimeout(renderUpdate)
+}
+document.addEventListener('pointerup', () => endDrag(true))
+document.addEventListener('pointercancel', () => endDrag(false))
+
+// Keys are only live while they are on screen. Leaving the window ends that,
+// but Orca coming forward for a moment on the way in does not.
+let keysTimer = null
+window.addEventListener('blur', () => {
+  endDrag(false)
+  clearTimeout(keysTimer)
+  if (state.wallMode === 'keys') keysTimer = setTimeout(() => { if (!document.hasFocus() && state.wallMode === 'keys') setWallMode(null) }, 700)
+})
+window.addEventListener('focus', () => clearTimeout(keysTimer))
+
 // Native window drag initiation from title bar or mini strip handle
 elApp.addEventListener('mousedown', (e) => {
   dragOrigin = null
@@ -1164,10 +1458,35 @@ document.addEventListener('keydown', (e) => {
     postNative('refresh', { force: true })
     return
   }
+  if (state.wallMode === 'keys' && !state.searchOpen && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat) {
+    const view = wallView(state.snapshot)
+    const index = keyIndex(e.code, view.columns, view.slots.length)
+    if (index >= 0) {
+      e.preventDefault()
+      const { bot } = view.slots[index]
+      setWallMode(null)
+      if (bot) triggerOpenBot(bot)
+      else showToast('这个 Bot 所在的电脑没连上', true)
+      return
+    }
+  }
+  if (e.target.matches?.('[data-wall-key]') && (e.key === 'Enter' || e.key === ' ')) {
+    e.preventDefault()
+    editWallName(e.target.dataset.wallKey)
+    return
+  }
   if (e.key === 'Escape') {
     if (contextMenuState) {
       e.preventDefault()
       closeContextMenu()
+      return
+    }
+    if (!state.searchOpen && (state.wallEdit || state.wallMode)) {
+      e.preventDefault()
+      if (e.isComposing) return
+      if (state.wallDrag) endDrag(false)
+      else if (state.wallEdit) { state.wallEdit = null; render(true) }
+      else setWallMode(null)
       return
     }
     if (state.searchOpen) {
@@ -1255,6 +1574,7 @@ window.__bccReceive = function (msg) {
       state.searchQuery = ''
       state.searchIndex = -1
       state.nodesPopoverOpen = false
+      if (!sameMode) Object.assign(state, { wallMode: null, wallEdit: null, wallDrag: null, wallPoint: null })
       Object.assign(state, next, wingState(msg))
       if (msg.miniHeight !== undefined) lastMiniHeight = msg.miniHeight
     }
@@ -1279,6 +1599,18 @@ window.__bccReceive = function (msg) {
     return
   }
 
+  if (msg.type === 'wallKeys') {
+    if (state.snapshot) openWallKeys()
+    return
+  }
+
+  // Where the pointer is while another app has the keyboard. WebKit itself
+  // only follows it in the key window. Absent means it has left.
+  if (msg.type === 'pointer') {
+    if (!state.wallDrag) pointAt(msg.x === undefined ? null : document.elementFromPoint(msg.x, msg.y))
+    return
+  }
+
   if (msg.type === 'snapshot') {
     refreshing = false
     state.bridgeStatus = 'connected'
@@ -1295,7 +1627,7 @@ window.__bccReceive = function (msg) {
     } else if (msg.snapshot?.activeWorkspaceId !== undefined) {
       updateWorkspaceFocus(state, msg.snapshot.activeWorkspaceId)
     }
-    render(true)
+    renderUpdate()
     return
   }
 
@@ -1315,6 +1647,7 @@ window.__bccReceive = function (msg) {
 
   if (msg.type === 'openResult' && finishOpen(state, msg)) {
     syncOpenIndicators()
+    syncReadout()
     syncNotice()
     if (msg.ok && msg.message) showToast(msg.message)
     if (!msg.ok) showToast(state.inlineNotice.message, true)
@@ -1325,10 +1658,11 @@ window.__bccReceive = function (msg) {
     if (msg.ok && msg.snapshot) {
       if (acceptAvatarAssets(state, msg.snapshot)) {
         state.snapshot = msg.snapshot
-        render(true)
+        renderUpdate()
       }
     } else if (!msg.ok) {
-      showToast(msg.message || '更新置顶失败，请稍后重试。', true)
+      showToast(msg.message || '没有保存成功，请稍后重试。', true)
+      postNative('refresh', { force: false })
     }
   }
 }

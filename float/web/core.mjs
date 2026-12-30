@@ -122,6 +122,10 @@ export function createInitialState(overrides = {}) {
     searchQuery: '',
     searchIndex: -1,
     tab: 'home',
+    wallMode: null,
+    wallEdit: null,
+    wallPoint: null,
+    wallDrag: null,
     site: 'all',
     peekKey: null,
     olderOpen: false,
@@ -391,17 +395,28 @@ export function botStatusTone(bot) {
   return 'mut'
 }
 
+// What a stopped or busy Bot is on. Only one that has really stopped waits for the owner.
+export function activityLine(bot) {
+  if (bot.activeSessionTitle) return bot.activeSessionTitle
+  if (bot.status === 'waiting') return '等待你的回应'
+  return bot.status === 'working' ? plainLine(bot.lastAsked) : ''
+}
+
+/** One line of a chat, without the markers Orca leaves for pictures. */
+export function plainLine(text) {
+  return String(text ?? '').replace(/\[Image[^\]]*\]/g, ' ').replace(/\s+/g, ' ').trim()
+}
+
 export function botSubtitle(bot, options = {}) {
   const parts = []
-  if (options.showWaitingContext && bot.activeSessionTitle) {
-    parts.push(bot.activeSessionTitle)
+  const context = options.showWaitingContext ? activityLine(bot) : ''
+  if (context) {
+    parts.push(context)
   } else if (options.showGroupName && bot.groupNames?.length) {
     parts.push(bot.groupNames.join('、'))
   }
   if (bot.isRemote) {
     parts.push(`远端 · ${bot.hostLabel || bot.host}`)
-  } else if (options.showWaitingContext && !bot.activeSessionTitle) {
-    parts.push('等待你的回应')
   }
   return parts.join(' · ')
 }

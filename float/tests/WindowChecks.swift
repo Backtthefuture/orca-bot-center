@@ -120,6 +120,9 @@ private func checkDockGeometry() {
     precondition(shouldOpenTrayMenu(eventType: .leftMouseUp, modifiers: [.option]))
     precondition(shouldOpenTrayMenu(eventType: .leftMouseUp, modifiers: [.control]))
     precondition(shouldOpenTrayMenu(eventType: .rightMouseUp, modifiers: []))
+    let stack = [30, 10, 20].map { [kCGWindowNumber as String: $0] as [String: Any] }
+    precondition(isWindow(20, below: 10, in: stack) && !isWindow(30, below: 10, in: stack))
+    precondition(!isWindow(99, below: 10, in: stack) && !isWindow(20, below: 99, in: stack), "an unseen window proves nothing")
     func info(_ n: Int, _ r: CGRect, _ pid: Int = 12, _ layer: Int = 0, _ visible: Bool = true) -> [String: Any] {
         ["kCGWindowOwnerPID": NSNumber(value: pid), "kCGWindowLayer": layer, "kCGWindowNumber": n,
          "kCGWindowIsOnscreen": visible, "kCGWindowBounds": r.dictionaryRepresentation]

@@ -309,6 +309,14 @@ struct OrcaWindow: Equatable {
     var pid: pid_t = 0
 }
 
+// The list runs front to back. Clicking Orca while it is already the active app
+// raises its window without any notification, and its shadow then falls on ours.
+func isWindow(_ number: Int, below host: Int, in windows: [[String: Any]]) -> Bool {
+    let order = windows.compactMap { $0[kCGWindowNumber as String] as? Int }
+    guard let mine = order.firstIndex(of: number), let other = order.firstIndex(of: host) else { return false }
+    return mine > other
+}
+
 // Window names and pixels are unnecessary. Bounds, layer and owner PID are public metadata.
 func largestOrcaWindow(in windows: [[String: Any]], pid: pid_t, primaryScreenHeight: CGFloat) -> OrcaWindow? {
     var largest: OrcaWindow?
@@ -545,6 +553,43 @@ final class FloatingPanel: NSPanel {
         }
         super.sendEvent(event)
     }
+}
+
+// WebKit follows the pointer only in the key window. After every jump that is
+// Orca, so the page is told where the pointer is while it is over this window.
+final class PointerWatch: NSResponder {
+    private weak var view: NSView?
+    private var lastSent: TimeInterval = 0
+    private var inside = false
+    var onMove: ((NSPoint?) -> Void)?
+
+    func attach(to view: NSView) {
+        self.view = view
+        view.addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                            owner: self))
+    }
+
+    func report(_ point: NSPoint?, keyWindow: Bool, now: TimeInterval) {
+        if let point = point, !keyWindow {
+            guard now - lastSent >= 0.03 else { return }
+            lastSent = now
+            inside = true
+            onMove?(point)
+        } else if point == nil, inside {
+            inside = false
+            lastSent = 0
+            onMove?(nil)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseMoved(with event: NSEvent) {
+        guard let view = view, let window = view.window else { return }
+        var point = view.convert(event.locationInWindow, from: nil)
+        if !view.isFlipped { point.y = view.bounds.height - point.y }
+        report(point, keyWindow: window.isKeyWindow, now: event.timestamp)
+    }
+    override func mouseExited(with event: NSEvent) { report(nil, keyWindow: false, now: event.timestamp) }
 }
 
 // MARK: - Localhost Bridge HTTP & SSE Client
@@ -851,7 +896,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var waitingForRestoreOnQuit = false
     private var globalHotkeyEnabled = true
     private var hotkeyRef: EventHotKeyRef?
+    private var keysHotkeyRef: EventHotKeyRef?
     private var hotkeyHandler: EventHandlerRef?
+    let pointerWatch = PointerWatch()
     private var layoutPref = DockLayoutPreference.auto
     private var drawerActive = false
     private var drawerOpen = false
@@ -865,6 +912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var drawerGrace: TimeInterval = 0
     private var drawerHandle: DrawerHandleView?
     private var searchOpen = false
+    private var hostCoversWing = false
     private var menuOpen = false
     private var fullScreenProbe: (window: OrcaWindow, value: Bool)?
     private var seamBacking: SeamBacking?
@@ -1115,7 +1163,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         let menu = trayMenu
         menu.addItem(withTitle: "显示 / 聚焦小窗", action: #selector(expandAndFocusWindow), keyEquivalent: "")
         menu.addItem(withTitle: "快速查找 (⌘K)", action: #selector(triggerQuickSearchFromMenu), keyEquivalent: "k")
-        hotkeyMenuItem = menu.addItem(withTitle: "全局快捷键 (⌥⇧B)", action: #selector(toggleGlobalHotkey), keyEquivalent: "")
+        menu.addItem(withTitle: "按键直达 (⌥⇧J)", action: #selector(openWallKeys), keyEquivalent: "")
+        hotkeyMenuItem = menu.addItem(withTitle: "全局快捷键 (⌥⇧B、⌥⇧J)", action: #selector(toggleGlobalHotkey), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
 
         dockMenuItem = menu.addItem(withTitle: "融合左侧", action: #selector(toggleDockFromMenu), keyEquivalent: "")
@@ -1217,8 +1266,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     private func unregisterGlobalHotkey() {
         if let ref = hotkeyRef { UnregisterEventHotKey(ref) }
+        if let ref = keysHotkeyRef { UnregisterEventHotKey(ref) }
         if let handler = hotkeyHandler { RemoveEventHandler(handler) }
         hotkeyRef = nil
+        keysHotkeyRef = nil
         hotkeyHandler = nil
     }
 
@@ -1234,16 +1285,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             var key = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                     nil, MemoryLayout<EventHotKeyID>.size, nil, &key) == noErr,
-                  key.signature == kHotKeySignature, key.id == 1 else { return OSStatus(eventNotHandledErr) }
+                  key.signature == kHotKeySignature, key.id == 1 || key.id == 2 else { return OSStatus(eventNotHandledErr) }
             let controller = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
-            controller.toggleVisibility()
+            if key.id == 2 { controller.openWallKeys() } else { controller.toggleVisibility() }
             return noErr
         }, 1, &spec, context, &hotkeyHandler)
         guard status == noErr else { return }
         let key = EventHotKeyID(signature: kHotKeySignature, id: 1)
         if RegisterEventHotKey(UInt32(kVK_ANSI_B), UInt32(optionKey | shiftKey), key, target, 0, &hotkeyRef) != noErr {
             unregisterGlobalHotkey()
+            return
         }
+        // Another app may own this one. The button in the window still works.
+        RegisterEventHotKey(UInt32(kVK_ANSI_J), UInt32(optionKey | shiftKey),
+                            EventHotKeyID(signature: kHotKeySignature, id: 2), target, 0, &keysHotkeyRef)
     }
 
     @objc private func toggleGlobalHotkey() {
@@ -1368,6 +1423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         webView.autoresizingMask = [.width, .height]
         webView.underPageBackgroundColor = .clear
         container.addSubview(webView)
+        pointerWatch.attach(to: webView)
+        pointerWatch.onMove = { [weak self] point in
+            self?.sendToWeb(point.map { ["type": "pointer", "x": Double($0.x), "y": Double($0.y)] } ?? ["type": "pointer"])
+        }
         panel.delegate = self
 
         if let url = URL(string: "bcc-app://local/index.html") {
@@ -1575,7 +1634,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
               let height = NSScreen.screens.first?.frame.height,
               let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return largestOrcaWindow(in: list, pid: app.processIdentifier, primaryScreenHeight: height)
+        let host = largestOrcaWindow(in: list, pid: app.processIdentifier, primaryScreenHeight: height)
+        hostCoversWing = host.map { isWindow(panel.windowNumber, below: $0.windowNumber, in: list) } ?? false
+        return host
+    }
+
+    private func restackWing() {
+        guard windowProvider == nil, mode == "dock-left", sideBySide, !drawerActive, panel.isVisible, let window = dockTarget,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+              isWindow(panel.windowNumber, below: window.windowNumber, in: list) else { return }
+        orderWing(window, foreground: dockIsForeground)
     }
 
     private func startDockTracking() {
@@ -1616,6 +1684,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if type == .leftMouseDown {
             if drawerActive, drawerOpen, !drawerPinned, !menuOpen, !panel.frame.contains(pointer()) {
                 setDrawer(open: false, animated: true)
+            }
+            // The window server raises Orca at some point during this click.
+            for delay in [0.0, 0.03, 0.08] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.restackWing() }
             }
             return
         }
@@ -2137,7 +2209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         // Side by side both windows share one level, so any other app covers and
         // uncovers them together. Only the overlay fallback must stay above Orca.
         let level: NSWindow.Level = foreground && !sideBySide ? .floating : .normal
-        guard forceOrder || front != dockFrontmostPID || old?.windowNumber != window.windowNumber ||
+        guard forceOrder || (sideBySide && hostCoversWing) || front != dockFrontmostPID || old?.windowNumber != window.windowNumber ||
                 !panel.isVisible || panel.level != level || before != panel.frame else { return }
         dockFrontmostPID = front
         panel.level = level
@@ -2786,6 +2858,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
                 }
             }
 
+        case "setKeysOpen":
+            // Shares the search rule: a drawer waits while it is being typed at.
+            guard let open = body["open"] as? Bool, mode != "mini" else { break }
+            searchOpen = open
+            if open, mode != "dock-left" || (dockIsForeground && dockTarget != nil) {
+                activateSelf()
+                panel.makeKeyAndOrderFront(nil)
+            }
+
         case "refresh":
             if body["fullAssets"] as? Bool == true { avatarAssetsHash = nil }
             let force = (body["force"] as? Bool) ?? true
@@ -3037,6 +3118,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         if peekingNative { togglePeek() }
         focusExpandedWindow()
         sendToWeb(["type": "openSearch"])
+    }
+
+    @objc private func openWallKeys() {
+        if peekingNative { togglePeek() }
+        if mode == "mini" { expandAndFocusWindow() } else { focusExpandedWindow() }
+        sendToWeb(["type": "wallKeys"])
     }
 
     @objc private func toggleModeFromMenu() {

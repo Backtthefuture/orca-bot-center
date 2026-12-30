@@ -77,6 +77,7 @@ const execFileAsync = promisify(execFile)
 
 const STORAGE_CUSTOM_GROUPS = 'customGroups'
 const STORAGE_PINNED_TARGETS = 'pinnedTargets'
+const PIN_ACTIONS: ReadonlySet<unknown> = new Set(['pin', 'unpin', 'moveTop', 'place', 'rename'])
 const STORAGE_PAIRED_CATALOG = 'pairedCatalog.v1'
 // Written by the panel from Orca's own theme event. The worker has no theme API.
 const STORAGE_COLOR_SCHEME = 'ui.colorScheme'
@@ -1595,10 +1596,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
   )
 
   function applyPinnedToSnapshot(snapshot: BotsSnapshot, pinnedTargets: PinnedTargetsConfig): void {
-    snapshot.pinnedTargets = {
-      groups: [...pinnedTargets.groups],
-      bots: [...pinnedTargets.bots]
-    }
+    snapshot.pinnedTargets = normalizePinnedTargets(pinnedTargets)
     sortGroupsByPinned(snapshot.groups, pinnedTargets.groups, snapshotGroupNaturalOrder)
     sortBots(snapshot.soloBots, pinnedTargets.bots)
     for (const group of snapshot.groups) {
@@ -1611,7 +1609,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
     const kind = input?.kind
     const action = input?.action
     const key = typeof input?.key === 'string' ? input.key.trim() : ''
-    if ((kind !== 'group' && kind !== 'bot') || (action !== 'pin' && action !== 'unpin' && action !== 'moveTop') || !key) {
+    if ((kind !== 'group' && kind !== 'bot') || !PIN_ACTIONS.has(action) || !key) {
       return {
         ok: false,
         pinnedTargets: normalizePinnedTargets(latestPinnedTargets ?? cachedSnapshot?.pinnedTargets),
@@ -1631,7 +1629,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
       const current = stored !== null && stored !== undefined
         ? normalizePinnedTargets(stored)
         : normalizePinnedTargets(latestPinnedTargets ?? cachedSnapshot?.pinnedTargets)
-      const next = applyPinnedTargetAction(current, { kind, key, action })
+      const next = applyPinnedTargetAction(current, { kind, key, action, before: input.before, name: input.name })
       await orca.storage.set(STORAGE_PINNED_TARGETS, next as unknown as JsonValue)
       latestPinnedTargets = next
       pinnedRevision += 1
@@ -1648,7 +1646,7 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
 
       return {
         ok: true,
-        pinnedTargets: { groups: [...next.groups], bots: [...next.bots] },
+        pinnedTargets: normalizePinnedTargets(next),
         snapshot
       }
     }

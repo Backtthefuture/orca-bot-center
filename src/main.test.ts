@@ -2071,9 +2071,16 @@ test('bots.updatePinnedTarget persists in orca.storage, preserves offline keys, 
     ])
     assert.equal(rPin.ok, true)
     assert.equal(b2Pin.ok, true)
-    assert.deepEqual(b2Pin.pinnedTargets.bots, ['local::b2', 'mini-1::r1'])
+    assert.deepEqual(b2Pin.pinnedTargets.bots, ['mini-1::r1', 'local::b2'], 'a new Bot never moves the others')
 
-    // moveTop puts remote bot first
+    // Drag local bot in front, name it, then moveTop puts remote bot first again
+    const placed = await worker.request('bots.updatePinnedTarget', { kind: 'bot', key: 'local::b2', action: 'place', before: 'mini-1::r1' })
+    assert.deepEqual(placed.pinnedTargets.bots, ['local::b2', 'mini-1::r1'])
+    const named = await worker.request('bots.updatePinnedTarget', { kind: 'bot', key: 'local::b2', action: 'rename', name: '短名' })
+    assert.deepEqual(named.snapshot?.pinnedTargets?.names, { 'local::b2': '短名' })
+    const reread = await worker.request('bots.snapshot', { force: true })
+    assert.deepEqual(reread.pinnedTargets, { groups: ['db:g2'], bots: ['local::b2', 'mini-1::r1'], names: { 'local::b2': '短名' } })
+    await worker.request('bots.updatePinnedTarget', { kind: 'bot', key: 'local::b2', action: 'rename', name: ' ' })
     const moved = await worker.request('bots.updatePinnedTarget', { kind: 'bot', key: 'mini-1::r1', action: 'moveTop' })
     assert.deepEqual(moved.pinnedTargets.bots, ['mini-1::r1', 'local::b2'])
 

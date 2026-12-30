@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 export const FLOAT_APP = 'Bot指挥台小窗.app'
 export const EXECUTABLE = 'BotCommandCenterFloat'
-const WEB = ['index.html', 'styles.css', 'core.mjs', 'membership.mjs', 'desk.mjs', 'desk.css', 'app.js']
+const WEB = ['index.html', 'styles.css', 'core.mjs', 'membership.mjs', 'desk.mjs', 'desk.css', 'wall.mjs', 'wall.css', 'app.js']
 export const FLOAT_SOURCES = ['build.sh', 'swift/Info.plist', 'swift/main.swift', 'swift/WingBridge.swift',
   'swift/DockPresentation.swift', ...WEB.map(f => 'web/' + f)]
 // One fixed, user-owned location. A plugin update replaces the bundle in place.
