@@ -36,7 +36,9 @@ test('Swift reuses discovery, rotates on 401 and restores SSE after the worker c
       req.on('end', () => {
         const body = JSON.parse(payload)
         commands.push(body)
-        res.end(JSON.stringify({ ok: body.action !== 'sidebar.search.toggle', action: body.action }))
+        res.end(JSON.stringify(body.action === 'sidebar.search.toggle'
+          ? { ok: false, message: '请返回 Orca 工作区' }
+          : { ok: true, action: body.action }))
       })
       return
     }

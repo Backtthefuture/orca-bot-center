@@ -3,6 +3,21 @@ import Foundation
 // Run the real BridgeClient on the main loop without opening a window or
 // reading the user's bridge file. The test server rotates its token twice.
 func runBridgeChecks() {
+    func tasksReply(_ json: String) -> OrcaCommandResult {
+        .decode(.success(Data(json.utf8)), for: .tasks)
+    }
+    let invalid = OrcaCommandResult.failure("指挥台返回了异常结果，请稍后重试")
+    precondition(tasksReply(#"{"ok":true,"action":"sidebar.left.toggle"}"#) == invalid)
+    precondition(tasksReply(#"{"ok":false,"message":"  "}"#) == invalid)
+    precondition(tasksReply("invalid") == invalid)
+    precondition(tasksReply(#"{"ok":false,"message":"请先在 Orca 中添加 Git 项目"}"#) ==
+                 .failure("请先在 Orca 中添加 Git 项目"))
+    precondition(OrcaCommandResult.decode(.failure(URLError(.cannotConnectToHost)), for: .tasks) ==
+                 .failure("小窗与 Orca 连接中断，请确认指挥台插件正在运行"))
+    precondition(OrcaCommandResult.decode(.failure(URLError(.timedOut)), for: .tasks) ==
+                 .failure("Orca 响应超时，请稍后重试"))
+    precondition(OrcaCommandResult.decode(.failure(NSError(domain: "BCCBridge", code: 401)), for: .tasks) ==
+                 .failure("小窗授权已失效，请从 Orca 重新打开小窗"))
     let discovery = URL(fileURLWithPath: CommandLine.arguments[1])
     let client = BridgeClient(discoveryURL: discovery)
     var frames = [String]()
@@ -33,11 +48,11 @@ func runBridgeChecks() {
                 precondition(client.currentBridge?.token == "second")
                 post("/pinned", body: ["kind": "group", "key": "db:g1", "action": "pin"]) {
                     client.runOrcaCommand(.sidebar) { sidebar in
-                        precondition(sidebar)
+                        precondition(sidebar == .success)
                         client.runOrcaCommand(.tasks) { tasks in
-                            precondition(tasks)
+                            precondition(tasks == .success)
                             client.runOrcaCommand(.search) { refused in
-                                precondition(!refused)
+                                precondition(refused == .failure("请返回 Orca 工作区"))
                                 client.startEventStream()
                             }
                         }

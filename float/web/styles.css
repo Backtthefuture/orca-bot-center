@@ -422,7 +422,7 @@ input:focus-visible {
 
 .wing-tools {
   display: grid;
-  grid-template-columns: 1.22fr 1fr 1fr;
+  grid-template-columns: 1.22fr 1.45fr 1fr;
   gap: 3px;
   padding: 0 7px 7px;
   border-bottom: 1px solid var(--line);
@@ -1186,6 +1186,9 @@ input:focus-visible {
 /* Floating Toast */
 .toast {
   position: absolute;
+  width: max-content;
+  text-wrap: balance;
+  line-height: 1.45;
   left: 50%;
   bottom: 40px;
   transform: translate(-50%, 6px);

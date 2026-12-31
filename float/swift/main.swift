@@ -145,6 +145,46 @@ enum OrcaAction: String {
     case search = "sidebar.search.toggle"
 }
 
+enum OrcaCommandResult: Equatable {
+    case success
+    case failure(String)
+
+    static func decode(_ result: Result<Data, Error>, for action: OrcaAction) -> Self {
+        switch result {
+        case .success(let data):
+            // Only a matching acknowledgement counts, especially for sidebar toggles.
+            struct Reply: Decodable { let ok: Bool; let action: String?; let message: String? }
+            if let reply = try? JSONDecoder().decode(Reply.self, from: data) {
+                if reply.ok && reply.action == action.rawValue { return .success }
+                if !reply.ok, let hint = reply.message?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !hint.isEmpty { return .failure(hint) }
+            }
+            return .failure("指挥台返回了异常结果，请稍后重试")
+        case .failure(let error):
+            let e = error as NSError
+            if e.domain == "BCCBridge" {
+                switch e.code {
+                case 1: return .failure("未连接到指挥台，请确认 Orca 已打开并启用插件")
+                case 401, 403: return .failure("小窗授权已失效，请从 Orca 重新打开小窗")
+                case 404, 501: return .failure("请更新指挥台插件并重新打开小窗")
+                default: break
+                }
+            }
+            if let network = error as? URLError {
+                switch network.code {
+                case .timedOut: return .failure("Orca 响应超时，请稍后重试")
+                case .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet, .cannotFindHost:
+                    return .failure("小窗与 Orca 连接中断，请确认指挥台插件正在运行")
+                default: break
+                }
+            }
+            return .failure("指挥台暂时无法执行操作，请稍后重试")
+        }
+    }
+}
+
+typealias OrcaCommandHandler = (OrcaAction, @escaping (OrcaCommandResult) -> Void) -> Void
+
 enum NativeSidebarState: String, Codable { case expanded, collapsed, unknown }
 
 struct SidebarSession: Codable {
@@ -660,15 +700,9 @@ final class BridgeClient: NSObject, URLSessionDataDelegate {
         request(path: path, body: data, completion: completion)
     }
 
-    func runOrcaCommand(_ action: OrcaAction, completion: @escaping (Bool) -> Void) {
+    func runOrcaCommand(_ action: OrcaAction, completion: @escaping (OrcaCommandResult) -> Void) {
         postJSON(path: "/orca-command", body: ["action": action.rawValue]) { result in
-            guard case .success(let data) = result,
-                  let body = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  body["ok"] as? Bool == true, body["action"] as? String == action.rawValue else {
-                completion(false)
-                return
-            }
-            completion(true)
+            completion(.decode(result, for: action))
         }
     }
 
@@ -853,7 +887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
     private var peekingNative = false
     private var dockWidth: CGFloat = 256
     private let accessibility: OrcaAccessibility
-    private let runCommand: (OrcaAction, @escaping (Bool) -> Void) -> Void
+    private let runCommand: OrcaCommandHandler
     private var commandBridgeReady = false
     private let wingTransport: WingTransport?
     private var hostOrcaPid: pid_t?
@@ -963,7 +997,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
 
     init(options: LaunchOptions, defaults: UserDefaults = .standard, bridge: BridgeClient = BridgeClient(),
          windowProvider: (() -> OrcaWindow?)? = nil, accessibility: OrcaAccessibility? = nil,
-         commandHandler: ((OrcaAction, @escaping (Bool) -> Void) -> Void)? = nil,
+         commandHandler: OrcaCommandHandler? = nil,
          wingTransport: WingTransport? = nil) {
         self.options = options
         self.defaults = defaults
@@ -1172,7 +1206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
         layoutRoot.submenu = makeLayoutMenu()
         menu.addItem(layoutRoot)
         peekMenuItem = menu.addItem(withTitle: "切换原生栏", action: #selector(toggleNativeSidebar), keyEquivalent: "")
-        tasksMenuItem = menu.addItem(withTitle: "打开 Orca 任务", action: #selector(showTasks), keyEquivalent: "")
+        tasksMenuItem = menu.addItem(withTitle: "打开 Orca 项目任务", action: #selector(showTasks), keyEquivalent: "")
         let modeItem = NSMenuItem(title: "切换为迷你头像条", action: #selector(toggleModeFromMenu), keyEquivalent: "m")
         modeMenuItem = modeItem
         menu.addItem(modeItem)
@@ -2099,9 +2133,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             guard state == .expanded, self.mode == "dock-left", !self.terminating, self.sideBySide,
                   self.commandBridgeReady, !self.accessibility.mouseDown(), self.sidebarSession?.matches(window) == true,
                   self.dockIsForeground || self.windowProvider != nil else { self.finishSidebarAction(); return }
-            self.runCommand(.sidebar) { [weak self] success in
+            self.runCommand(.sidebar) { [weak self] result in
                 guard let self else { return }
-                if success && self.sidebarSession?.matches(window) == true {
+                if result == .success && self.sidebarSession?.matches(window) == true {
                     self.sidebarSession?.didAutoCollapseNativeSidebar = true
                 }
                 self.finishSidebarAction()
@@ -3107,10 +3141,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKSc
             sidebarPending = true
         }
         if windowProvider == nil { activateOrcaApp() }
-        runCommand(action) { [weak self] ok in
+        runCommand(action) { [weak self] result in
             guard let self else { return }
             if action == .sidebar { self.finishSidebarAction() }
-            if !ok { self.sendToWeb(["type": "toast", "message": "未能完成操作，请检查 Orca 连接"]) }
+            if case .failure(let hint) = result {
+                self.sendToWeb(["type": "toast", "message": hint, "commandFailure": true])
+            }
         }
     }
 

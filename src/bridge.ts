@@ -33,7 +33,7 @@ const MAX_BODY_BYTES = 64 * 1024
 const SSE_PING_INTERVAL_MS = 25_000
 
 const orcaActions = ['sidebar.left.toggle', 'view.tasks', 'sidebar.search.toggle'] as const
-type OrcaAction = typeof orcaActions[number]
+export type OrcaAction = typeof orcaActions[number]
 
 function readOrcaAction(body: unknown): OrcaAction | undefined {
   if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).length !== 1 ||

@@ -289,10 +289,10 @@ private final class WingFixture {
         })
     }
 
-    func command(_ action: OrcaAction, completion: @escaping (Bool) -> Void) {
+    func command(_ action: OrcaAction, completion: @escaping (OrcaCommandResult) -> Void) {
         commands.append(action)
         if action == .sidebar { sidebar = sidebar == .expanded ? .collapsed : .expanded }
-        completion(true)
+        completion(action == .tasks ? .failure("请先退出 Orca 设置页面") : .success)
     }
 }
 
@@ -346,6 +346,8 @@ func runWindowChecks() {
     let prefs = UserDefaults(suiteName: domain)!
     let isFullHeightScenario = scenario == "fullheight"
     let wing = scenario.hasPrefix("wing")
+    let testDockWidth: CGFloat = scenario == "wingmanual" ? 220 : 256
+    if wing { prefs.set(Double(testDockWidth), forKey: "dockWidth") }
     let startsExpanded = wing || ["float", "fullheight", "dock", "dockrestore", "anchors", "drawer", "zorder"].contains(scenario)
     if scenario == "dockrestore" {
         prefs.set("dock-left", forKey: "lastExpandedMode")
@@ -570,7 +572,7 @@ func runWindowChecks() {
                         document.querySelector('.wing-guide')?.textContent.includes('开启自动让位') &&
                         document.querySelector('[data-action=enable-wing]') && !document.querySelector('.wing')
                         """)
-                    let fallback = computeDockLeftFrame(orcaRect: sim.original, dockWidth: 256, topInset: 148,
+                    let fallback = computeDockLeftFrame(orcaRect: sim.original, dockWidth: testDockWidth, topInset: 148,
                         bottomInset: 30, visibleRect: sim.screen.visibleFrame)
                     precondition(panel.frame == fallback && sim.commands.isEmpty && sim.writes.isEmpty)
                     if scenario == "wingmanual" {
@@ -596,8 +598,10 @@ func runWindowChecks() {
                     document.querySelector('.docked-left.wing') && !document.querySelector('.wing-guide, .peek-pill') &&
                     document.querySelector('.panefoot').clientHeight + 1 === 30 &&
                     document.querySelector('[data-action=native-sidebar]').textContent.trim() === '原生栏' &&
-                    document.querySelector('[data-action=orca-tasks]').textContent.trim() === '任务' &&
-                    [...document.querySelectorAll('.wing-tools button')].every(b => b.getBoundingClientRect().right <= innerWidth)
+                    document.querySelector('[data-action=orca-tasks]').textContent.trim() === '项目任务' &&
+                    document.querySelector('[data-action=orca-tasks]').getAttribute('aria-label') === '项目任务' &&
+                    [...document.querySelectorAll('.wing-tools button')].every(b =>
+                      b.scrollWidth <= b.clientWidth && b.getBoundingClientRect().right <= innerWidth)
                     """)
                 precondition(panel.frame.maxX == sim.current.minX && !panel.frame.intersects(sim.current))
                 precondition(panel.frame.minY == sim.current.minY && panel.frame.maxY == sim.current.maxY)
@@ -608,6 +612,11 @@ func runWindowChecks() {
                     precondition(sim.commands.isEmpty && sim.writes.isEmpty)
                     try await click("native-sidebar")
                     try await click("orca-tasks")
+                    try await waitFor("""
+                        innerWidth === 220 && document.querySelector('#toast.show')?.textContent ===
+                          '请先退出 Orca 设置页面' &&
+                        document.querySelector('#toast').scrollWidth <= document.querySelector('#toast').clientWidth
+                        """)
                     try await click("orca-search")
                     try await until { sim.commands == [.sidebar, .tasks, .search] }
                     precondition(sim.writes.isEmpty)

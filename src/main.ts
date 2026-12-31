@@ -9,7 +9,7 @@ import { homedir } from 'node:os'
 import { extname, join } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
-import { findCurrentFloatApp, startLocalBridge, type LocalBridgeHandle } from './bridge'
+import { findCurrentFloatApp, startLocalBridge, type LocalBridgeHandle, type OrcaAction } from './bridge'
 import { buildFloatApp, currentFloatDigest, FloatBuildError, FIRST_BUILD, UPDATE_BUILD } from './float-build'
 import { AvatarStore } from './avatars'
 import { currentProfile, environmentFor, FRESH_MS, inTime, mascotDirectory, PairedCatalog, parseEnvironments,
@@ -421,6 +421,58 @@ const DEFAULT_DEPS: WorkerDeps = {
   now: () => Date.now(),
   enablePolling: true,
   enableLocalBridge: true
+}
+
+// Orca checks the full project list, not the focused workspace. Ask only after
+// the host declined the action. A partial or failed read cannot prove absence.
+async function hasGitProject(host: OrcaWorkerApi['host'], runCli: WorkerDeps['runOrcaCli']): Promise<boolean | undefined> {
+  try {
+    let projects: { kind?: unknown }[]
+    let complete: boolean
+    if (host.has('project.list')) {
+      const list = await host.call('project.list', {}, { signal: AbortSignal.timeout(1000) })
+      projects = list.projects
+      complete = list.truncated === false
+    } else {
+      // Older hosts do not expose project.list. Do not probe the filesystem.
+      const data = JSON.parse(await runCli(['repo', 'list', '--json'], 1000))
+      if (data?.ok !== true || !Array.isArray(data.result)) return undefined
+      projects = data.result
+      complete = !data.truncated && !data._meta?.truncated
+    }
+    if (projects.some(p => p?.kind === 'git')) return true
+    if (complete && projects.every(p => p?.kind === 'folder')) return false
+  } catch {
+    // A timeout, unsupported host, or missing read access is inconclusive.
+  }
+  return undefined
+}
+
+async function commandFailure(action: OrcaAction, error: unknown, host: OrcaWorkerApi['host'],
+                              runCli: WorkerDeps['runOrcaCli']): Promise<string> {
+  const { code, message } = (error ?? {}) as { code?: unknown; message?: unknown }
+  const detail = typeof message === 'string' ? message : ''
+  // Never forward raw host messages: they can contain paths and identifiers.
+  if (code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted') {
+    return '请在 Orca 插件设置中检查指挥台的授权'
+  }
+  if (code === 'unknown_method' || code === 'invalid_params') return '当前 Orca 不支持此操作，请更新 Orca'
+  if (code === 'timeout') return 'Orca 响应超时，请稍后重试'
+  if (code === 'rate_limited') return '操作太频繁，请稍后重试'
+  if (detail.includes('no window open')) return '请先打开 Orca 主窗口'
+
+  // Both a missing Git project and the Settings view produce the same
+  // action_unavailable reply, exposed to workers as "unavailable".
+  const viewRefused = code === 'action_unavailable' || detail.includes(action + ' cannot run in this view')
+  if (action === 'view.tasks' && (viewRefused || code === 'unavailable')) {
+    const git = await hasGitProject(host, runCli)
+    if (git === false) return '请先在 Orca 中添加 Git 项目'
+    if (git && viewRefused) return '请先退出 Orca 设置页面'
+    if (viewRefused) return '请退出设置并确认已添加 Git 项目'
+  }
+  if (viewRefused) return '当前页面无法执行此操作，请返回 Orca 工作区'
+  if (action === 'view.tasks') return '暂时无法打开项目任务，请回到 Orca 主窗口重试'
+  return 'Orca 未能执行操作，请确认主窗口已打开。'
 }
 
 let activeCleanup: (() => Promise<void> | void) | null = null
@@ -1892,8 +1944,8 @@ export function activateWithDeps(orca: OrcaWorkerApi, overrides?: Partial<Worker
           try {
             await orca.host.call('commands.run', { action })
             return { ok: true, action }
-          } catch {
-            return { ok: false, message: 'Orca 未能执行操作，请确认主窗口已打开。' }
+          } catch (error) {
+            return { ok: false, message: await commandFailure(action, error, orca.host, deps.runOrcaCli) }
           }
         },
         getActiveWorkspaceId: () => activeWorkspaceId,

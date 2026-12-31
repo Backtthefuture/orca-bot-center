@@ -2,7 +2,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   buildBotsSnapshot,
@@ -72,7 +72,9 @@ async function mountRoutingWorker(runOrcaCli: WorkerDeps['runOrcaCli'], override
   })
 }
 
-test('wing actions reach only commands.run after authentication and never expose internal host errors', async () => {
+async function withWingBridge(check: (
+  host: ReturnType<typeof mockHost>, post: (action: string, bearer?: string) => Promise<Response>
+) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), 'bcc-wing-'))
   const file = join(dir, 'bridge.json')
   const worker = await mountRoutingWorker(async () => cliJson({ bots: [], worktrees: [] }),
@@ -87,22 +89,71 @@ test('wing actions reach only commands.run after authentication and never expose
     const post = (action: string, bearer = token) => fetch('http://127.0.0.1:' + port + '/orca-command', {
       method: 'POST', headers: { Authorization: 'Bearer ' + bearer }, body: JSON.stringify({ action })
     })
-    worker.host.respond('commands.run', { ran: true })
-    assert.equal((await post('view.tasks', 'invalid')).status, 401)
-    assert.equal((await post('workspace.rename')).status, 400)
-    assert.deepEqual(worker.host.callsOf('commands.run'), [])
-    const actions = ['sidebar.left.toggle', 'view.tasks', 'sidebar.search.toggle']
-    for (const action of actions) assert.deepEqual(await (await post(action)).json(), { ok: true, action })
-    assert.deepEqual(worker.host.callsOf('commands.run'), actions.map(action => ({ action })))
-    worker.host.respond('commands.run', () => { throw new Error('/private/internal') })
-    const failure = await (await post('sidebar.left.toggle')).json() as { ok: boolean; message: string }
-    assert.equal(failure.ok, false)
-    assert.ok(failure.message && !failure.message.includes('/private/internal'))
-    assert.equal(worker.host.callsOf('commands.run').length, 4)
+    await check(worker.host, post)
   } finally {
     await worker.deactivate()
     await rm(dir, { recursive: true, force: true })
   }
+}
+
+test('wing actions reach only commands.run after authentication and never expose internal host errors', async () => {
+  await withWingBridge(async (host, post) => {
+    host.respond('commands.run', { ran: true })
+    assert.equal((await post('view.tasks', 'invalid')).status, 401)
+    assert.equal((await post('workspace.rename')).status, 400)
+    assert.deepEqual(host.callsOf('commands.run'), [])
+    const actions = ['sidebar.left.toggle', 'view.tasks', 'sidebar.search.toggle']
+    for (const action of actions) assert.deepEqual(await (await post(action)).json(), { ok: true, action })
+    assert.deepEqual(host.callsOf('commands.run'), actions.map(action => ({ action })))
+    assert.deepEqual(host.callsOf('project.list'), [])
+    host.respond('commands.run', () => { throw new Error('/private/internal') })
+    const failure = await (await post('sidebar.left.toggle')).json() as { ok: boolean; message: string }
+    assert.equal(failure.ok, false)
+    assert.ok(failure.message && !failure.message.includes('/private/internal'))
+    assert.equal(host.callsOf('commands.run').length, 4)
+    assert.deepEqual(host.callsOf('project.list'), [])
+  })
+})
+
+test('project tasks distinguish no Git, Settings, and incomplete project data without replaying a command', async () => {
+  await withWingBridge(async (host, post) => {
+    host.respond('commands.run', () => { throw hostError('unavailable', 'view.tasks cannot run in this view.') })
+    const folder = { kind: 'folder', id: 'f', name: 'Folder', path: '/folder', hostId: 'local' }
+    const git = { ...folder, kind: 'git', id: 'g', name: 'Git', path: '/git' }
+    const needGit = '请先在 Orca 中添加 Git 项目'
+    const settings = '请先退出 Orca 设置页面'
+    const unknown = '请退出设置并确认已添加 Git 项目'
+    const cases = [
+      [{ projects: [], truncated: false }, needGit],
+      [{ projects: [folder], truncated: false }, needGit],
+      [{ projects: [folder, git], truncated: false }, settings],
+      [{ projects: [git], truncated: true }, settings],
+      [{ projects: [folder], truncated: true }, unknown],
+      [{ projects: [{}], truncated: false }, unknown],
+      [() => { throw hostError('timeout', '/private/internal') }, unknown]
+    ] as const
+    for (const [projects, message] of cases) {
+      host.respond('project.list', projects)
+      assert.deepEqual(await (await post('view.tasks')).json(), { ok: false, message })
+    }
+    assert.equal(host.callsOf('commands.run').length, cases.length)
+    assert.equal(host.callsOf('project.list').length, cases.length)
+  })
+})
+
+test('project task permission, window and response errors do not suggest adding Git or reconnecting', async () => {
+  await withWingBridge(async (host, post) => {
+    for (const [code, detail, message] of [
+      ['unavailable', 'Orca has no window open to do this in', '请先打开 Orca 主窗口'],
+      ['timeout', '/private/internal', 'Orca 响应超时，请稍后重试'],
+      ['capability_denied', '/private/internal', '请在 Orca 插件设置中检查指挥台的授权'],
+      ['action_failed', '/private/internal', '暂时无法打开项目任务，请回到 Orca 主窗口重试']
+    ]) {
+      host.respond('commands.run', () => { throw hostError(code, detail) })
+      assert.deepEqual(await (await post('view.tasks')).json(), { ok: false, message })
+    }
+    assert.deepEqual(host.callsOf('project.list'), [])
+  })
 })
 
 test('status bar refresh retains the original summary with no bridge or launcher', async () => {

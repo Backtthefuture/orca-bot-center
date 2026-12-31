@@ -120,7 +120,7 @@ function postNative(type, payload = {}) {
   }
 }
 
-function showToast(message, isError = false) {
+function showToast(message, isError = false, duration = isError ? 3400 : 2200) {
   if (!elToast || !message) return
   elToast.textContent = message
   elToast.classList.toggle('error', Boolean(isError))
@@ -128,7 +128,7 @@ function showToast(message, isError = false) {
   if (toastTimer) clearTimeout(toastTimer)
   toastTimer = setTimeout(() => {
     elToast.classList.remove('show')
-  }, isError ? 3400 : 2200)
+  }, duration)
 }
 
 function applyTheme() {
@@ -556,7 +556,7 @@ function renderWingTools() {
   const nativeTip = state.showPermissionGuide ? '暂时让出位置，查看原生栏' : '展开或收起 Orca 原生左侧栏'
   return `<nav class="wing-tools" aria-label="Orca 快捷操作">
     <button type="button" data-action="native-sidebar" aria-label="原生栏" title="${nativeTip}">${ic('sidebar', 'sm')}原生栏</button>
-    <button type="button" data-action="orca-tasks" aria-label="任务" title="打开 Orca 任务">${ic('tasks', 'sm')}任务</button>
+    <button type="button" data-action="orca-tasks" aria-label="项目任务" title="打开 Orca 项目任务（需添加 Git 项目）">${ic('tasks', 'sm')}项目任务</button>
     <button type="button" data-action="orca-search" aria-label="Orca 搜索" title="切换 Orca 搜索栏">${ic('search', 'sm')}搜索</button>
   </nav>${state.showPermissionGuide ? `<section class="wing-guide${state.permissionAttempted ? ' attempted' : ''}">
     <span title="也可手动向右拖动 Orca 左边缘，给指挥台留出空间">开启自动让位<span>即可 0 遮挡并排</span></span>
@@ -1590,7 +1590,7 @@ window.__bccReceive = function (msg) {
   }
 
   if (msg.type === 'toast') {
-    showToast(msg.message)
+    showToast(msg.message, false, msg.commandFailure ? 4000 : undefined)
     return
   }
 
